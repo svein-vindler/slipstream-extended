@@ -42,7 +42,7 @@ def _assert_profile_only_fit_change(frozen, fresh):
     assert frozen[14:] == fresh[14:]  # Every message byte and the file CRC.
     assert int.from_bytes(frozen[2:4], "little") == 21218
     profile = Profile["version"]["major"] * 1000 + Profile["version"]["minor"]
-    assert int.from_bytes(fresh[2:4], "little") == profile == 21221
+    assert int.from_bytes(fresh[2:4], "little") == profile == 21222
     assert hashlib.sha256(fresh).digest() != hashlib.sha256(frozen).digest()
     for body in (frozen, fresh):
         decoder = Decoder(Stream.from_byte_array(body))
