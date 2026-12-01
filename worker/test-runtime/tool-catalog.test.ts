@@ -312,14 +312,15 @@ it("advertises the explicit terminal inspection input only in refresh registrati
     if (!mode.refresh) { expect(tool).toBeUndefined(); continue; }
     const schema = tool!.inputSchema;
     expect((schema.properties as Record<string, unknown>).terminal_inspection).toEqual({ type: "boolean",
-      description: "Only for an explicitly requested later inspection of the same request_id after its three automatic windows. One opportunity per job, spent even on unknown/error; never enable for automatic polling." });
+      description: "Use for a later explicitly requested inspection of the same request_id after its three automatic windows, or for an expired candidate missing its startup receipt. One opportunity per job, including unknown results or errors. Automatic polling never uses it." });
     expect(schema.required ?? []).not.toContain("terminal_inspection");
     const validate = validator.getValidator(schema);
     expect(validate({}).valid).toBe(true);
     expect(validate({ terminal_inspection: false }).valid).toBe(true);
     expect(validate({ request_id: "11111111-1111-4111-8111-111111111111", terminal_inspection: true }).valid).toBe(true);
     expect(validate({ terminal_inspection: "true" }).valid).toBe(false);
-    expect(tool!.description).toContain("at most one additional inspection after those three windows");
+    expect(tool!.description).toContain("One later, explicitly requested terminal inspection");
+    expect(tool!.description).toContain("expired known candidate with a missing startup receipt");
     expect(tool!.description).toContain("Never set it automatically");
     expect(tool!.description).toContain("Unknown or failed inspection consumes that opportunity");
     expect(tool!.description).toContain("does not prove data readiness");
