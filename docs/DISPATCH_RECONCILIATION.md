@@ -27,7 +27,7 @@ I/O is pending, including eviction/restart. Stale GET results cannot rebase onto
 a newer revision: they can close only their own claim, without refunding a ticket,
 releasing another owner or publishing their observation.
 
-Matched startup metadata is stored before any run GET on the same claim and
+For ordinary observations, matched startup metadata is stored before the run GET on the same claim and
 revision. Unmarked older owners are retained without upgrading them to this
 contract. Verification requires the actual run response ID, configured repository and head
 repository, workflow, workflow_dispatch event, ref and source SHA, together with
@@ -36,6 +36,17 @@ that establish mode and requested coverage. A full startup receipt plus matching
 actual run verifies queued/running job status; it establishes no source check or
 package readiness. Terminal still requires relevant per-run metadata.
 Missing/malformed/mismatched evidence cannot release the duplicate guard.
+
+Targeted activity and night sync can also settle a known dispatch that GitHub
+failed before assigning a runner. A direct POST candidate must still own the
+original request and revision. After the startup window ends, a confirmed
+absent startup receipt allows a bounded GET for the exact run and a GET for its
+latest attempt's jobs. The configured repository, workflow, ref and SHA must
+match. GitHub must report a failed first attempt and exactly one failed refresh
+job with zero runner ID, an empty runner name and zero executed steps. A missing,
+ambiguous or changed response retains the guard. A confirmed non-start closes
+the job as `startup_failure` and records that neither the runner nor the source
+check started. It establishes no data coverage.
 
 Only a newly committed observation is fresh evidence for this response. Cached
 terminal facts retain job status; targeted cached results do not reassert current
@@ -51,7 +62,8 @@ it does not establish a particular complete, fresh activity/night package.
   explicit status request can spend a remaining ticket, with at most one run GET.
   No automatic polling window starts after expiry. A new explicit sync request
   has the separate bounded overlap lane described below.
-- After all three tickets are spent, a later expressly requested
+- After all three tickets are spent, or after the original expiry for a known
+  targeted candidate without its startup receipt, a later expressly requested
   `refresh_status(request_id=..., terminal_inspection=true)` can admit at most
   one additional inspection for that same modern targeted operation. Omitted
   or false leaves ordinary admission unchanged. Never enable it automatically.
@@ -61,8 +73,9 @@ it does not establish a particular complete, fresh activity/night package.
   Optional `terminal_inspection_used: true` is persisted in the existing operation
   payload with its read claim in the same transaction/CAS, before external I/O.
   Unknown, failed and interrupted observations spend it; no refund/reset/TTL
-  release or legacy adoption. `polls` remains three and the daily debit remains.
-  Existing per-call bounds still apply, including one run GET after expiry.
+  release or legacy adoption. The existing poll count and daily debit remain.
+  An expired ordinary claim gets one run GET. A pre-runner check gets the two
+  GitHub reads described above.
 - A new explicit `sync_latest_activity` or `sync_latest_night` request can
   reconcile at most one old blocker before ordinary admission, including an old
   active job for the same scope. This is not a background poll or an automatic
@@ -76,8 +89,11 @@ it does not establish a particular complete, fresh activity/night package.
   For an activity repair, the immutable receipt-bound descriptor separately names
   the resolved activity/date; it may fill omitted original fields, but cannot
   contradict an explicit original date or activity ID. Its resolved scope and
-  repair origin must match that transformation. General, candidate, unmarked
-  legacy, conflicted and open-claim records cannot enter this lane.
+  repair origin must match that transformation. The pre-runner check is also
+  available to a known targeted candidate after expiry or exhaustion of all
+  three polls. That candidate requires an exact original admission instant and
+  can have zero polls after expiry. General, unmarked legacy, conflicted and
+  open-claim records cannot enter this lane.
   New requests capture one admission instant for requestedAt and the2hour expiry.
   Older modern producers used two clock reads. A differing requestedAt is accepted
   only when it is no later than admission and the unchanged original
@@ -92,7 +108,8 @@ it does not establish a particular complete, fresh activity/night package.
   read claim and its allowance are saved under the coordinator's transaction/
   revision CAS before I/O. The lane
   reserves the operation and actor/operation/run25second gates, allows one
-  bounded startup-receipt GET and one exact GitHub run GET, and permits no report,
+  bounded startup-receipt GET and either one exact GitHub run GET or the two
+  pre-runner reads described above. It permits no report,
   diagnostics, run-list or dispatch calls. Each control object remains bounded
   at64KiB. `polls`, `terminal_inspection_used` and the old daily debit stay intact.
   A separate shared allowance admits at most 12 such observations per UTC day
@@ -133,7 +150,8 @@ it does not establish a particular complete, fresh activity/night package.
   status window keeps a25second actor/operation gate across aliases and honors
   the existing actor/run gate, at most five run GETs and the existing
   30-per-minute rate limit. It may reserve one fixed receipt before a run ID exists.
-- The adapter currently uses at most one run GET per admitted observation.
+- The adapter uses at most one run GET per admitted observation. The confirmed
+  pre-runner branch also gets the latest-attempt jobs for that run.
   Conservative early return does not increase or refill any maximum.
 - Operation/request ID, candidate and verified run ID resolve ownership before
   general fallback. Changing alias, actor, day or request cannot refill targeted
@@ -171,7 +189,8 @@ A merged patch does not change a Worker still running an older build; private
 rollout and its existing authentication gates remain separate release steps.
 A rollout must check compatibility with older in-flight consumers. New code
 reads older operations without the optional inspection or overlap marker. Older
-strict operation readers cannot decode a record with either new marker or claim intent;
+strict operation readers cannot decode a record with either new marker, claim
+intent or an in-flight `startup_check` field.
 rollback can therefore make those jobs fail-closed unavailable even though their
 history and spent opportunity remain. Rolling code back does not undo the
 persisted inspection/reconciliation or make it available again. Code rollback

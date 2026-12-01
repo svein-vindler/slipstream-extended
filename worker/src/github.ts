@@ -279,7 +279,7 @@ export async function getRefreshRun(
 export type DispatchRunSource = { repository: string; workflow: string; ref: string; source_sha: string };
 
 export async function getDispatchRun(config: RefreshConfig, runId: number, fetcher: Fetcher = fetch):
-  Promise<{ run: RefreshRun; source: DispatchRunSource | null }> {
+  Promise<{ run: RefreshRun; source: DispatchRunSource | null; runAttempt: number | null }> {
   if (!Number.isSafeInteger(runId) || runId <= 0) throw new Error("Invalid dispatch run ID.");
   const payload = asObject(await githubJson(config, repositoryPath(config) + "/actions/runs/" + runId,
     { method: "GET" }, fetcher));
@@ -292,8 +292,24 @@ export async function getDispatchRun(config: RefreshConfig, runId: number, fetch
     && asObject(payload?.head_repository)?.full_name === config.repository
     && payload?.event === "workflow_dispatch" && payload.head_branch === branch
     && typeof sha === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha);
-  return { run, source: matches ? { repository: config.repository, workflow: config.workflow,
+  const attempt = payload?.run_attempt;
+  const runAttempt = typeof attempt === "number" && Number.isSafeInteger(attempt) && attempt > 0 ? attempt : null;
+  return { run, runAttempt, source: matches ? { repository: config.repository, workflow: config.workflow,
     ref: config.ref, source_sha: sha as string } : null };
+}
+
+export async function dispatchJobNeverStarted(config: RefreshConfig, runId: number, sourceSha: string,
+  fetcher: Fetcher = fetch): Promise<boolean> {
+  if (!Number.isSafeInteger(runId) || runId <= 0) throw new Error("Invalid dispatch run ID.");
+  const payload = asObject(await githubJson(config, repositoryPath(config) + "/actions/runs/" + runId
+    + "/jobs?filter=latest&per_page=2", { method: "GET" }, fetcher));
+  if (payload?.total_count !== 1 || !Array.isArray(payload.jobs) || payload.jobs.length !== 1) return false;
+  const job = asObject(payload.jobs[0]);
+  // The first attempt must still be latest. Empty steps alone do not prove non-start.
+  return typeof job?.id === "number" && Number.isSafeInteger(job.id) && job.id > 0
+    && job.run_id === runId && job.run_attempt === 1 && job.head_sha === sourceSha && job.name === "refresh"
+    && job.status === "completed" && job.conclusion === "failure" && job.runner_id === 0 && job.runner_name === ""
+    && Array.isArray(job.steps) && job.steps.length === 0;
 }
 
 export async function pollRefreshRun(

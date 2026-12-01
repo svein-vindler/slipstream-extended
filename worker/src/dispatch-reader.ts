@@ -1,6 +1,6 @@
-import { getDispatchRun, type RefreshConfig, type RefreshRun } from "./github";
+import { dispatchJobNeverStarted, getDispatchRun, type RefreshConfig, type RefreshRun } from "./github";
 import { dispatchReadEvidenceSchema, type DispatchClaim, type DispatchIdentity, type DispatchOperation,
-  type DispatchReadEvidence } from "./dispatch-operations";
+  type DispatchReadEvidence, type DispatchReadKind } from "./dispatch-operations";
 import { latestActivityReportSchema } from "./latest-activity-report";
 import { refreshReportSchema } from "./refresh-report";
 import { latestNightReportSchema, activityRepairReportSchema, pipelineDiagnosticsSchema,
@@ -33,7 +33,7 @@ export class DispatchReader {
     let committed = false;
     let candidateRun: RefreshRun | null = null;
     let receiptMissing = false;
-    const take = async (kind: "run" | "receipt" | "report" | "diagnostics") => {
+    const take = async (kind: DispatchReadKind) => {
       const permitted = await coordinator.takeDispatchRead(identity, claimed.claim!, current.revision, kind, this.now());
       if (!permitted) return false;
       current = permitted;
@@ -51,7 +51,18 @@ export class DispatchReader {
           receiptVerified = true;
         }
       }
-      if (receiptVerified && current.candidate_run_id && await take("run")) {
+      if (receiptMissing && claimed.claim.startup_check && current.candidate_run_id && await take("startup_run")) {
+        const observed = await getDispatchRun(this.config, current.candidate_run_id, this.fetcher);
+        const descriptor = current.descriptor;
+        if (descriptor && observed.source && observed.runAttempt === 1
+          && observed.run.status === "completed" && observed.run.conclusion === "failure" && await take("startup_jobs")
+          && await dispatchJobNeverStarted(this.config, observed.run.id, observed.source.source_sha, this.fetcher)) {
+          // Lifecycle proof only. There is no producer receipt, report or Garmin check.
+          evidence = { run_id: observed.run.id, status: "completed", conclusion: "startup_failure",
+            binding: { run_id: observed.run.id, ...observed.source,
+              correlation_source: "direct_ack", coverage: descriptor } };
+        }
+      } else if (receiptVerified && current.candidate_run_id && await take("run")) {
         const observed = await getDispatchRun(this.config, current.candidate_run_id, this.fetcher);
         candidateRun = observed.run;
         if (observed.source && current.descriptor && current.startup_receipt

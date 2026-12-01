@@ -1,6 +1,6 @@
 import { readCurrentNightContext, applyNightUserContext } from "./night-view";
 import { DispatchReader } from "./dispatch-reader";
-import { dispatchStatus } from "./dispatch-status";
+import { dispatchNeverStarted, dispatchStatus } from "./dispatch-status";
 import type { DispatchOperation, DispatchClaim, DispatchDescriptor } from "./dispatch-operations";
 /**
  * Slipstream - remote MCP connector (Cloudflare Worker).
@@ -171,11 +171,12 @@ class FitnessService {
   private retainedTargetedStatus(operation: DispatchOperation): Record<string, unknown> {
     const ended = operation.dispatch_state === "verified_terminal";
     const rejected = operation.dispatch_state === "post_rejected";
+    const neverStarted = dispatchNeverStarted(operation);
     const status = syncStatus({ kind: operation.origin === "targeted_night" ? "night" : "activity" });
     if (ended) {
       status.job_state = operation.last_observation?.conclusion === "success" ? "completed" : "failed";
       status.job_conclusion = operation.last_observation?.conclusion ?? null;
-      status.job_start_confirmed = true;
+      status.job_start_confirmed = !neverStarted;
     } else {
       status.job_state = rejected ? "not_started" : "unknown";
       status.job_start_confirmed = rejected ? false : null;
@@ -184,7 +185,9 @@ class FitnessService {
     return { accepted: false, available: true, request_id: operation.operation_id,
       terminal: ended || rejected, data_ready: false, activity_ready: null, should_continue_polling: false,
       sync_status: status, latency: latency(null), dispatch_status: dispatchStatus(operation),
-      message: "The targeted request detail is unavailable. Persisted job history remains, but current package readiness is unverified. Use stored-data read tools to inspect existing data." };
+      ...(neverStarted ? { reason: "github_job_not_started" } : {}),
+      message: neverStarted ? "GitHub failed this job before a runner started. The dispatch guard was released. No source check ran."
+        : "The targeted request detail is unavailable. Persisted job history remains, but current package readiness is unverified. Use stored-data read tools to inspect existing data." };
   }
 
   private async ownedGeneralStatus(operation: DispatchOperation, intent: DispatchClaim["intent"],
@@ -584,13 +587,13 @@ class FitnessService {
 
       server.registerTool("refresh_status", {
       title: "Check Garmin refresh status",
-      description: "Wait briefly for a general refresh, activity import or night sync without starting a new job. Run-only manual night checks validate the night report and canonical sleep/HRV. Read sync_status for job state, source-check time, completeness, freshness, missing components and required user action; use data_state=ready for readiness. Legacy run-only data_ready is workflow success. Null latency is unknown. Pass request_id from a targeted activity/night request (preferred), or the returned run_id. Targeted jobs permit three short automatic polling windows in total. Stop polling when should_continue_polling is false, even if terminal is false; report the state and retry guidance. Only when explicitly requested later, pass the same request_id with terminal_inspection=true for at most one additional inspection after those three windows. Never set it automatically. Unknown or failed inspection consumes that opportunity. It starts no new job and does not prove data readiness. Ordinary status checks start no Garmin job.",
+      description: "Wait briefly for a general refresh, activity import or night sync without starting a new job. Run-only manual night checks validate the night report and canonical sleep/HRV. Read sync_status for job state, source-check time, completeness, freshness, missing components and required user action; use data_state=ready for readiness. Legacy run-only data_ready is workflow success. Null latency is unknown. Pass request_id from a targeted activity/night request (preferred), or the returned run_id. Targeted jobs permit three short automatic polling windows in total. Stop polling when should_continue_polling is false, even if terminal is false; report the state and retry guidance. One later, explicitly requested terminal inspection is available for the same request_id after the three windows or for an expired known candidate with a missing startup receipt. Never set it automatically. Unknown or failed inspection consumes that opportunity. It starts no new job and does not prove data readiness. Ordinary status checks start no Garmin job.",
       inputSchema: z.object({
         request_id: requestIdSchema.optional(),
         run_id: z.number().int().positive().optional()
           .describe("GitHub Actions run ID returned by refresh_today or sync_latest_activity; omit only for a general latest-status check"),
         terminal_inspection: z.boolean().optional()
-          .describe("Only for an explicitly requested later inspection of the same request_id after its three automatic windows. One opportunity per job, spent even on unknown/error; never enable for automatic polling."),
+          .describe("Use for a later explicitly requested inspection of the same request_id after its three automatic windows, or for an expired candidate missing its startup receipt. One opportunity per job, including unknown results or errors. Automatic polling never uses it."),
       }),
       outputSchema: outputSchemas.refresh_status,
       annotations: {

@@ -1,5 +1,5 @@
 import { DispatchReader, type DispatchObservation } from "./dispatch-reader";
-import { dispatchStatus, dispatchStatusSchema } from "./dispatch-status";
+import { dispatchNeverStarted, dispatchStatus, dispatchStatusSchema } from "./dispatch-status";
 import type { DispatchClaim, DispatchDescriptor, DispatchOperation } from "./dispatch-operations";
 import { readCurrentCoachInput } from "./coach-selection";
 import { activityCalendarYears, localCalendarDay, sourceUtcClock, supportedActivityCalendarContract } from "./activity-clock";
@@ -619,13 +619,17 @@ export class FreshDataService {
     }
     if (observed.operation.dispatch_state === "verified_terminal") {
       const success = observed.operation.last_observation?.conclusion === "success";
+      const neverStarted = dispatchNeverStarted(observed.operation);
       status.job_state = success ? "completed" : "failed";
       status.job_conclusion = observed.operation.last_observation?.conclusion ?? null;
-      status.job_start_confirmed = true; status.polling_state = "complete"; status.next_action = "none";
+      status.job_start_confirmed = !neverStarted; status.polling_state = "complete"; status.next_action = "none";
       status.fresh = null;
       if (snapshot.complete) status.data_state = "unknown";
-      return this.response(snapshot, "The verified job has ended. Current-job source evidence is not re-read, so current package readiness is unverified. Stored data remain available through read tools.",
+      const message = neverStarted ? "GitHub failed this job before a runner started. The dispatch guard was released. No source check ran."
+        : "The verified job has ended. Current-job source evidence is not re-read, so current package readiness is unverified. Stored data remain available through read tools.";
+      return this.response(snapshot, message,
         { accepted, available: true, request_id: job.request_id, terminal: true, should_continue_polling: false,
+          ...(neverStarted ? { reason: "github_job_not_started" } : {}),
           data_ready: false, activity_ready: null,
           sync_status: status, dispatch_status: dispatchStatus(observed.operation) });
     }

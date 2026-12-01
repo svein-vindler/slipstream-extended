@@ -8,6 +8,11 @@ export const dispatchStatusSchema = z.strictObject({ version: z.literal(1), oper
   next_action: z.enum(["inspect_dispatch", "none"]),
 });
 
+export function dispatchNeverStarted(operation: DispatchOperation): boolean {
+  return operation.last_observation?.conclusion === "startup_failure"
+    && operation.verified_binding?.correlation_source === "direct_ack";
+}
+
 export function dispatchStatus(operation: DispatchOperation, pollingStopped = true): z.infer<typeof dispatchStatusSchema> {
   const held = operation.owner_released_at === null;
   const action = held && (pollingStopped || operation.evidence_conflict);
