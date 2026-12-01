@@ -67,7 +67,7 @@ async function report(scenario: string, began: number, extra: Record<string, unk
     operation_storage: state.storage.sql.exec("SELECT count(*) AS rows, coalesce(sum(length(payload)),0) AS payload_bytes FROM dispatch_operations_v1").toArray()[0],
   }));
   const ceilings: Record<string, number> = { unknown_after_expiry: 38, late_receipt_active_then_completed: 23,
-    known_post_rejected: 5, post_receipt_get_denied: 21 };
+    known_post_rejected: 5, post_receipt_get_denied: 22 }; // Includes the bounded missing-receipt read after expiry.
   expect(counts.r2_get).toBeLessThanOrEqual(ceilings[scenario]);
   expect([counts.r2_head, counts.r2_list, counts.r2_put]).toEqual([0, 0, 0]);
   expect(sql.operation_storage.rows).toBe(1);
@@ -127,17 +127,23 @@ it("C8 frozen-sequence resource: explicit POST rejection terminates but preserve
   await report("known_post_rejected", began, { safely_not_accepted: true, cooldown_retained: true, daily_used: await usage() });
 });
 
-it("C8 frozen-sequence resource: accepted ACK awaits absent startup without reaching the denied GET", async () => {
+it("an accepted ACK waits for startup and retains its guard when the expired check is denied", async () => {
   const began = performance.now();
-  const provider: typeof fetch = async (_input, init) => init?.method === "POST"
-    ? Response.json({ workflow_run_id: RUN.id }) : new Response(null, { status: 403 });
+  const reads: string[] = [];
+  const provider: typeof fetch = async (input, init) => {
+    if (init?.method === "POST") return Response.json({ workflow_run_id: RUN.id });
+    reads.push(new URL(String(input)).pathname);
+    return new Response(null, { status: 403 });
+  };
   const first = await service(provider).request(REQUEST);
   expect(first).toMatchObject({ reason: "awaiting_startup_receipt", accepted: true, terminal: false,
     should_continue_polling: true, data_ready: false });
+  expect(counts.github_get).toBe(0);
   const late = await service(provider, NOW + 3 * 60 * 60_000).request(REQUEST);
   expect(late.request_id).toBe(first.request_id); expect(record(late.sync_status).job_start_confirmed).toBeNull();
   expect(await coordinator.activeFreshJob(freshScope(REQUEST), NOW + 3 * 60 * 60_000)).toMatchObject({ run_id: RUN.id });
-  expect(counts.github_post).toBe(1); expect(counts.github_get).toBe(0); expect(await usage()).toBe(1);
-  await report("post_receipt_get_denied", began, { post_receipt_seen: true, candidate_run_binding_lost: false, provider_denial_reached: false, missing_startup_proof: true,
+  expect(counts.github_post).toBe(1); expect(counts.github_get).toBe(1); expect(await usage()).toBe(1);
+  expect(reads).toEqual([`/repos/${CONFIG.repository}/actions/runs/${RUN.id}`]);
+  await report("post_receipt_get_denied", began, { post_receipt_seen: true, candidate_run_binding_lost: false, provider_denial_reached: true, missing_startup_proof: true,
     reservation_retained: true, daily_used: await usage() });
 });

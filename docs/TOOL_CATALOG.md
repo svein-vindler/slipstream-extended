@@ -1172,7 +1172,7 @@ Activity-level bests: longest distance, longest time, most elevation, fastest pa
 
 ### `refresh_status`
 
-Wait briefly for a general refresh, activity import or night sync without starting a new job. Run-only manual night checks validate the night report and canonical sleep/HRV. Read sync_status for job state, source-check time, completeness, freshness, missing components and required user action; use data_state=ready for readiness. Legacy run-only data_ready is workflow success. Null latency is unknown. Pass request_id from a targeted activity/night request (preferred), or the returned run_id. Targeted jobs permit three short automatic polling windows in total. Stop polling when should_continue_polling is false, even if terminal is false; report the state and retry guidance. Only when explicitly requested later, pass the same request_id with terminal_inspection=true for at most one additional inspection after those three windows. Never set it automatically. Unknown or failed inspection consumes that opportunity. It starts no new job and does not prove data readiness. Ordinary status checks start no Garmin job.
+Wait briefly for a general refresh, activity import or night sync without starting a new job. Run-only manual night checks validate the night report and canonical sleep/HRV. Read sync_status for job state, source-check time, completeness, freshness, missing components and required user action; use data_state=ready for readiness. Legacy run-only data_ready is workflow success. Null latency is unknown. Pass request_id from a targeted activity/night request (preferred), or the returned run_id. Targeted jobs permit three short automatic polling windows in total. Stop polling when should_continue_polling is false, even if terminal is false; report the state and retry guidance. One later, explicitly requested terminal inspection is available for the same request_id after the three windows or for an expired known candidate with a missing startup receipt. Never set it automatically. Unknown or failed inspection consumes that opportunity. It starts no new job and does not prove data readiness. Ordinary status checks start no Garmin job.
 
 **Effect:** Status read; may contact GitHub and update coordination/poll bookkeeping; starts no Garmin job.
 
@@ -1196,7 +1196,7 @@ Wait briefly for a general refresh, activity import or night sync without starti
       "type": "integer"
     },
     "terminal_inspection": {
-      "description": "Only for an explicitly requested later inspection of the same request_id after its three automatic windows. One opportunity per job, spent even on unknown/error; never enable for automatic polling.",
+      "description": "Use for a later explicitly requested inspection of the same request_id after its three automatic windows, or for an expired candidate missing its startup receipt. One opportunity per job, including unknown results or errors. Automatic polling never uses it.",
       "type": "boolean"
     }
   },
