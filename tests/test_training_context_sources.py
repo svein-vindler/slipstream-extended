@@ -16,7 +16,7 @@ from scripts.build_training_context_contract import DTO, build, synthetic_fit
 
 
 def test_pinned_session_fields_and_decoder_scale():
-    assert version("garmin-fit-sdk") == "21.221.0"
+    assert version("garmin-fit-sdk") == "21.222.0"
     session = Profile["messages"][18]
     assert session["messages_key"] == "session_mesgs"
     for number, name in [(24, "total_training_effect"), (137, "total_anaerobic_training_effect")]:
@@ -81,6 +81,31 @@ def test_raw_float_nan_projection_keeps_missing_values_and_real_source_hash(
         "id": "42", "name": DTO["activityName"], "type": "running",
         "start_time_gmt": DTO["startTimeGMT"], "start_time_local": DTO["startTimeLocal"],
     }
+
+
+@pytest.mark.parametrize("wire,messages,error_messages", [
+    ("0e20e552160000002e464954ec864000001200030501000601000a048600049305000000e016",
+     {"session_mesgs": [{"sport": "fitness_equipment", "sub_sport": "station",
+                         "total_cycles": 5, "total_reps": 5}]}, []),
+    ("0e20e5522d0000002e464954ae21800000120007fe0284020486fd0486050100180102890102a80485000000f8892945009129450122000000780093da",
+     {}, ["FIT Runtime Error at byte: 14 Unexpected compressed timestamp header found"]),
+], ids=["additive-station-mapping", "unsupported-compressed-timestamp"])
+def test_sdk_station_mapping_and_compressed_timestamp_keep_actual_wire_provenance(
+        wire, messages, error_messages):
+    # Fixed invented inputs encoded with profile21.221; CRCs remain valid.
+    raw = bytes.fromhex(wire)
+    decoder = Decoder(Stream.from_byte_array(bytearray(raw)))
+    assert decoder.is_fit() and decoder.check_integrity()
+    for scale in (False, True):
+        decoded, errors = Decoder(Stream.from_byte_array(bytearray(raw))).read(
+            apply_scale_and_offset=scale, merge_heart_rates=False)
+        assert decoded == messages
+        assert [str(error) for error in errors] == error_messages
+        assert [type(error).__name__ for error in errors] == ["RuntimeError"] * len(error_messages)
+    projected = json.loads(json_bytes(decode_fit(raw, activity=DTO)))
+    assert projected["messages"] == messages
+    assert projected["decode_errors"] == error_messages
+    assert projected["source_fit_sha256"] == hashlib.sha256(raw).hexdigest()
 
 
 @pytest.mark.parametrize("nested", [False, True])

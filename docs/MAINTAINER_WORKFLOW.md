@@ -179,6 +179,11 @@ and its content hash can therefore differ from older decoding. Preserve actual
 raw FIT bytes and their SHA256; this update does not force reingestion,
 regenerate stored analyses or migrate historical data.
 
+SDK 21.222.0 recognizes the station sub-sport and adds session total_reps for
+that subtype while retaining total_cycles. Compressed timestamp records remain
+unsupported with an updated diagnostic. These vendor changes can affect new
+JSON projections; preserve actual raw FIT hashes and existing stored history.
+
 ### Source maps and existing installations
 
 [Wrangler 4.151](https://github.com/cloudflare/workers-sdk/releases/tag/wrangler%404.151.0)
