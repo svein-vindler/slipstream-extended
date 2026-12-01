@@ -112,6 +112,42 @@ def _download_track(g, activity_id, data_dir: str) -> str | None:
         return None
 
 
+def activity_from_summary(raw: dict, *, track_file: str | None = None) -> Activity:
+    """Map an already fetched Garmin list entry to the shared summary row."""
+    kind = raw.get("activityType")
+    type_key = activity_text(kind.get("typeKey")) if isinstance(kind, dict) else None
+    distance = activity_metric(raw.get("distance"))
+    elapsed = activity_metric(raw.get("duration"))
+    moving = activity_metric(raw.get("movingDuration"))
+    moving_fallback = moving is None and elapsed is not None
+    if moving is None:
+        moving = elapsed
+    power = activity_metric(raw.get("avgPower"))
+    if power is None:
+        power = activity_metric(raw.get("averagePower"))
+    local_date = activity_local_date(raw.get("startTimeLocal"))
+    return Activity(
+        source="garmin",
+        source_id=str(raw.get("activityId")),
+        start=_parse_start(raw),
+        sport=canonical_sport(type_key),
+        raw_sport=type_key,
+        name=activity_text(raw.get("activityName")),
+        distance_km=(distance / 1000.0) if distance is not None else None,
+        moving_s=int(moving) if moving is not None else None,
+        moving_s_is_elapsed_fallback=moving_fallback,
+        elapsed_s=int(elapsed) if elapsed is not None else None,
+        elevation_gain_m=activity_metric(raw.get("elevationGain")),
+        avg_hr=activity_metric(raw.get("averageHR")),
+        max_hr=activity_metric(raw.get("maxHR")),
+        avg_watts=power,
+        calories=activity_metric(raw.get("calories")),
+        track_file=track_file,
+        local_start_date=local_date,
+        local_start_time=raw.get("startTimeLocal") if local_date is not None else None,
+    )
+
+
 def fetch(
     days_back: int = 30,
     download_tracks: bool = False,
@@ -125,42 +161,9 @@ def fetch(
     start = (requested_end - timedelta(days=days_back)).isoformat()
     raw_list = g.get_activities_by_date(start, requested_end.isoformat())
 
-    out: list[Activity] = []
-    for r in raw_list:
-        aid = r.get("activityId")
-        activity_type = r.get("activityType")
-        type_key = activity_text(activity_type.get("typeKey")) if isinstance(activity_type, dict) else None
-        dist_m = activity_metric(r.get("distance"))
-        elapsed = activity_metric(r.get("duration"))
-        moving = activity_metric(r.get("movingDuration"))
-        moving_fallback = moving is None and elapsed is not None
-        if moving is None:
-            moving = elapsed
-        power = activity_metric(r.get("avgPower"))
-        if power is None:
-            power = activity_metric(r.get("averagePower"))
-        local_date = activity_local_date(r.get("startTimeLocal"))
-        out.append(Activity(
-            source="garmin",
-            source_id=str(aid),
-            start=_parse_start(r),
-            sport=canonical_sport(type_key),
-            raw_sport=type_key,
-            name=activity_text(r.get("activityName")),
-            distance_km=(dist_m / 1000.0) if dist_m is not None else None,
-            moving_s=int(moving) if moving is not None else None,
-            moving_s_is_elapsed_fallback=moving_fallback,
-            elapsed_s=int(elapsed) if elapsed is not None else None,
-            elevation_gain_m=activity_metric(r.get("elevationGain")),
-            avg_hr=activity_metric(r.get("averageHR")),
-            max_hr=activity_metric(r.get("maxHR")),
-            avg_watts=power,
-            calories=activity_metric(r.get("calories")),
-            track_file=_download_track(g, aid, data_dir) if download_tracks else None,
-            local_start_date=local_date,
-            local_start_time=(
-                r.get("startTimeLocal")
-                if local_date is not None else None
-            ),
+    return [
+        activity_from_summary(raw, track_file=(
+            _download_track(g, raw.get("activityId"), data_dir) if download_tracks else None
         ))
-    return out
+        for raw in raw_list
+    ]
