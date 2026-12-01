@@ -18,7 +18,7 @@ from .r2_store import R2Store, missing_object
 from .signal_series import DailySignalCollector
 from .sources import garmin, garmin_health
 from .summary_export import publish_derived as export_summaries
-from .summary_publication import prepare_normal_base
+from .summary_publication import VerifiedEmptyDerivedBaseProof, prepare_normal_base
 from .summary_restore import decode_summary
 from .writer import write_dataset
 
@@ -65,8 +65,9 @@ def _recent_allowed(check, stream, now):
         return False
 
 
-def select_windows(store, data_dir, now, *, force_reconcile=False, required_wide_scopes=()):
-    """Missing/invalid receipts or missing datasets require the retained wide window."""
+def select_windows(store, data_dir, now, *, force_reconcile=False, required_wide_scopes=(),
+                   prefer_recent=False):
+    """Use wide windows for initial datasets, forced repair and ordinary due reconciliation."""
     windows = {}
     for stream, filename, header in [("activities", "activities.csv", "Activity ID,"),
                                      ("health", "health_daily.csv", "Date,")]:
@@ -74,8 +75,9 @@ def select_windows(store, data_dir, now, *, force_reconcile=False, required_wide
         exists = path.is_file()
         if exists:
             decode_summary(path.read_bytes(), header)
-        check = _read_check(store, stream)
-        wide = force_reconcile or stream in required_wide_scopes or not exists or not _recent_allowed(check, stream, now)
+        check = _read_check(store, stream) if not prefer_recent else None
+        wide = (force_reconcile or stream in required_wide_scopes or not exists
+                or not (prefer_recent or _recent_allowed(check, stream, now)))
         days = POLICY[stream]["wide" if wide else "recent"]
         # Keep the existing activity adapter's inclusive `days_back` semantics.
         start = now.date() - timedelta(days=days - (stream == "health"))
@@ -128,7 +130,8 @@ def provider_diagnostics(client):
 
 
 def run(data_dir="data", *, store=None, client=None, now=None, force_reconcile=False,
-        request_pause=0.15, base=None, flow_id=None, night_source_checks=False):
+        request_pause=0.15, base=None, flow_id=None, night_source_checks=False,
+        source_only_night=False):
     started = time.perf_counter()
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
@@ -139,7 +142,10 @@ def run(data_dir="data", *, store=None, client=None, now=None, force_reconcile=F
                if not (Path(data_dir) / filename).is_file()}
     flow_id = flow_id or uuid4().hex
     base = prepare_normal_base(data_dir, store=store, flow_id=flow_id, base=base, allow_direct_initial=True)
-    windows = select_windows(store, data_dir, now, force_reconcile=force_reconcile, required_wide_scopes=missing)
+    if source_only_night and isinstance(base, VerifiedEmptyDerivedBaseProof):
+        missing = POLICY.keys()
+    windows = select_windows(store, data_dir, now, force_reconcile=force_reconcile,
+                             required_wide_scopes=missing, prefer_recent=source_only_night)
     client = client or garmin._login()
     health_stats = {"sdk_calls": 0, "source_errors": 0, "invalid_dates": 0}
     signals = DailySignalCollector(store)
@@ -164,7 +170,8 @@ def run(data_dir="data", *, store=None, client=None, now=None, force_reconcile=F
     # have been successfully exported. Partial metrics retain old CSV values.
     manifest = export_summaries(data_dir, store=store, base=base, flow_id=flow_id)
     with summary_component_budget(store):
-        signal_report = signals.publish(source_checks=night_source_checks)
+        signal_report = signals.publish(source_checks=night_source_checks,
+                                        refresh_references=not source_only_night)
     hashes = {entry["name"]: entry["sha256"] for entry in manifest["files"]}
     ready = {"activities": activity_complete, "health": health_complete}
     checkpoints = 0

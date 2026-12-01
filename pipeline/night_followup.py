@@ -90,7 +90,7 @@ def _stored_current_night(store, day: str, now: datetime) -> bool:
 
 def run_command(
     operation: Callable[..., Any], *, store_factory, login: Callable[[], Any],
-    now: datetime | None = None, defer_references: bool = False, **kwargs,
+    now: datetime | None = None, defer_references: bool = False, allow_admission_drain=True, **kwargs,
 ):
     if os.environ.get("GITHUB_EVENT_NAME") != "schedule":
         return operation(**kwargs)
@@ -107,7 +107,8 @@ def run_command(
 
     if not _stored_current_night(store, local_day.isoformat(), instant):
         night = recent_health.run(days=1, store=store, garmin=source(), today=local_day,
-                                  night_references=True, defer_fresh_references=True)
+                                  night_references=True, defer_fresh_references=True,
+                                  allow_admission_drain=allow_admission_drain)
     else:
         from .latest_night import collect_heart_rate
 
@@ -130,25 +131,12 @@ def run_command(
     return result
 
 
-def _calendar_incomplete(report):
-    """Remove the unrequested rolling/discovery part of the global tail count."""
-    closed = report.get("closed_pending")
-    if closed is None:
-        # Capacity/closure could not be established; never invent completion.
-        return report.get("status") in {"held", "bounded_pending", "calendar_timezone_required"}
-    rolling = sum(row["count"] for channels in report.get("rolling_eligible_remaining", {}).values()
-                  for row in channels.values())
-    discovery = report.get("discovery_eligible_remaining", {}).get("count", 0)
-    # refresh_pending defines closed_pending as closed calendar + these two
-    # rolling cohorts. Open periods are already excluded by that producer.
-    return closed > rolling + discovery
-
-
 def run_morning(*, store, login, now=None):
-    """Current night and bounded calendar tail, without a historical source job."""
+    """Reconcile the current night and its rolling references."""
     if os.environ.get("GITHUB_EVENT_NAME") != "schedule":
         raise ValueError("Morning follow-up requires a scheduled invocation")
-    result = run_command(lambda **kwargs: {}, store_factory=lambda: store, login=login, now=now)
+    result = run_command(lambda **kwargs: {}, store_factory=lambda: store, login=login, now=now,
+                         allow_admission_drain=False)
     night = result["night_followup"]
     streams = night.get("streams", {})
     heart = night.get("heart_rate", {})
@@ -157,19 +145,10 @@ def run_morning(*, store, login, now=None):
             or any(row.get("status") in {"invalid_response", "import_error"}
                    for row in heart.get("source_results", []))):
         raise RuntimeError("Morning night source verification failed")
-    from .night_baseline_refresh import refresh_pending
-
-    # An empty rolling endpoint filter retains the existing week/month tail
-    # without discovering or draining the historical rolling-reference queue.
-    from .reference_coverage import CalendarCoverage
-    coverage=CalendarCoverage()
-    calendar = refresh_pending(store, rolling_endpoints=[],coverage_observer=coverage)
-    calendar['coverage']=coverage.result()
     baseline = night["baseline_refresh"]
-    baseline["calendar_refresh"] = calendar
+    baseline["calendar_refresh"] = {"status": "not_run", "reason": "separate_history"}
     night.update(kind="recent-health-sync", streams=streams,
                  status=night.get("status", "complete" if heart.get("status") == "stored" else "partial"))
-    if (_calendar_incomplete(calendar) or calendar['coverage']['coverage_complete'] is not True
-            or baseline.get('coverage',{}).get('coverage_complete') is not True):
+    if baseline.get("coverage", {}).get("coverage_complete") is not True:
         night["status"] = "partial"
     return night

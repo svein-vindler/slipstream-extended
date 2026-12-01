@@ -42,6 +42,11 @@ class StorageWire:
     def __init__(self):
         self.objects = {}
         self.metadata = {}
+        self.interrupt_summary_commit = False
+
+    @staticmethod
+    def etag(data):
+        return '"' + hashlib.md5(data, usedforsecurity=False).hexdigest() + '"'
 
     def send(self, request):
         target = urlsplit(request.url)
@@ -57,22 +62,37 @@ class StorageWire:
                     + rows + '</ListBucketResult>').encode()
         elif request.method == 'PUT':
             body = request.body if isinstance(request.body, bytes) else request.body.read()
-            self.objects[key] = body
-            self.metadata[key] = {k.lower(): v.decode() if isinstance(v, bytes) else v
-                                  for k, v in request.headers.items()
-                                  if k.lower() in ('content-type', 'content-encoding')}
-            headers['etag'] = '"' + hashlib.md5(body, usedforsecurity=False).hexdigest() + '"'
-            body = b''
+            conditions = {k.lower(): v.decode() if isinstance(v, bytes) else v
+                          for k, v in request.headers.items()}
+            prior = self.objects.get(key)
+            if (conditions.get('if-none-match') == '*' and prior is not None
+                    or ('if-match' in conditions
+                        and (prior is None or self.etag(prior) != conditions['if-match']))):
+                status, body = 412, b'<Error><Code>PreconditionFailed</Code></Error>'
+            elif self.interrupt_summary_commit and key == 'summary/manifest.json':
+                status, body = 412, b'<Error><Code>PreconditionFailed</Code></Error>'
+            else:
+                self.objects[key] = body
+                self.metadata[key] = {k: conditions[k] for k in ('content-type', 'content-encoding')
+                                      if k in conditions}
+                headers['etag'] = self.etag(body)
+                body = b''
         elif key in self.objects:
             body = self.objects[key] if request.method == 'GET' else b''
-            headers = {**self.metadata[key], 'content-length': str(len(self.objects[key]))}
+            headers = {**self.metadata[key], 'content-length': str(len(self.objects[key])),
+                       'etag': self.etag(self.objects[key])}
         else:
             status, body = 404, b'<Error><Code>NoSuchKey</Code></Error>'
         return AWSResponse(request.url, status, headers, Raw(body))
 
 
 @pytest.fixture
-def runtime(monkeypatch):
+def wire():
+    return StorageWire()
+
+
+@pytest.fixture
+def runtime(monkeypatch, wire):
     def forbidden(*args, **kwargs):
         raise AssertionError('Unexpected network/authentication')
 
@@ -103,7 +123,12 @@ def runtime(monkeypatch):
         assert method == 'GET' and kwargs['allow_redirects'] is False
         response = requests.Response()
         response.status_code = 200
-        if '/activity-service/activity/123' in url:
+        if '/activitylist-service/activities/search' in url:
+            start_index = int(kwargs["params"]["start"])
+            row = {**detail, **detail['summaryDTO'], 'activityType': {'typeKey': 'running'},
+                   'movingDuration': 1800, 'distance': 5000}
+            response._content = json.dumps([row] if start_index == 0 else []).encode()
+        elif '/activity-service/activity/123' in url:
             response._content = json.dumps(detail).encode()
         elif '/download-service/files/activity/123' in url:
             response._content = fit
@@ -117,7 +142,6 @@ def runtime(monkeypatch):
     guarded = ReadOnlyGarmin(sdk)
     measured = MeasuredGarmin(lambda: guarded)
     source = measured.get()
-    wire = StorageWire()
     client = boto3.client('s3', endpoint_url='https://synthetic.invalid',
                           aws_access_key_id='synthetic', aws_secret_access_key='synthetic',
                           region_name='auto', config=Config(
@@ -262,3 +286,103 @@ def test_imported_native_local_year_artifacts_feed_real_targeted_coach(runtime, 
     pointer = json.loads(store.get('activities/2027/123/coach-input/v1/latest-ready.json'))
     analysis = json.loads(gzip.decompress(store.get(pointer['analysis_key'])))
     assert analysis['activity']['date'] == '2027-01-01'
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_normal_activity_is_visible_with_coach_and_recovers_summary_conflict(
+    runtime, wire, tmp_path, monkeypatch, interrupt,
+):
+    import csv
+
+    from pipeline import summary_export, summary_publication
+    from pipeline.schema import Activity
+    from pipeline.summary_publication import SummaryConflict
+    from pipeline.writer import write_dataset
+
+    _, source, store, calls, _ = runtime
+    seed = tmp_path / "seed"
+    write_dataset([Activity(source="garmin", source_id="1", name="Older run", sport="run",
+                            start=datetime(2026, 12, 30, 8, tzinfo=UTC))], str(seed))
+    health = b"Date,Weight KG\n2026-12-30,70\n"
+    (seed / "health_daily.csv").write_bytes(health)
+    manifest = summary_export.run(str(seed), store=store)
+    prior_manifest = wire.objects["summary/manifest.json"]
+    old = {item["snapshot_key"]: wire.objects[item["snapshot_key"]] for item in manifest["files"]}
+    store.put('coach/profiles/v1/2026-01-01/synthetic.json', json.dumps({
+        'profile_id': 'synthetic-profile', 'effective_from': '2026-01-01',
+        'zones': [{'label': 'synthetic', 'min_bpm': 100, 'max_bpm': 150}],
+    }).encode(), 'application/json')
+    args = dict(garmin=source, store=store, request_pause=0, output_dir=str(tmp_path))
+    if interrupt:
+        wire.interrupt_summary_commit = True
+        with pytest.raises(SummaryConflict):
+            activity_refresh.run(**args)
+        wire.interrupt_summary_commit = False
+        assert wire.objects["summary/manifest.json"] == prior_manifest
+    report = activity_refresh.run(**args)
+    assert report["by_status"] == ({"unchanged": 1} if interrupt else {"refreshed": 1})
+    assert report["activities"][0]["coach_status"] == "ready"
+    visible = gzip.decompress(wire.objects["summary/activities.csv"]).decode()
+    rows = list(csv.DictReader(io.StringIO(visible)))
+    assert [(row["Activity ID"], row["Activity Local Date"]) for row in rows] == [
+        ("garmin-123", "2027-01-01"), ("garmin-1", ""),
+    ]
+    assert gzip.decompress(wire.objects["summary/health_daily.csv"]) == health
+    assert all(wire.objects[key] == body for key, body in old.items())
+    assert "activities/2027/123/coach-input/v1/latest-ready.json" in wire.objects
+    assert sum('/download-service/' in url for _, url in calls) == 2
+    generated = datetime.fromisoformat(json.loads(wire.objects["summary/manifest.json"])["generated_at"])
+
+    class NextDay(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (generated + timedelta(days=1)).astimezone(tz)
+
+    monkeypatch.setattr(summary_publication, "datetime", NextDay)
+    before = store.operations["put"]
+    assert activity_refresh.run(**args)["by_status"] == {"unchanged": 1}
+    assert store.operations["put"] == before
+
+
+@pytest.mark.parametrize("failure", ["import", "pacing"])
+def test_failed_duplicate_activity_cannot_supply_the_published_summary(
+    runtime, tmp_path, monkeypatch, failure,
+):
+    from pipeline import summary_export
+    from pipeline.writer import write_dataset
+
+    detail, source, store, _, _ = runtime
+    seed = tmp_path / "seed"
+    write_dataset([], str(seed))
+    (seed / "health_daily.csv").write_bytes(b"Date,Weight KG\n")
+    summary_export.run(str(seed), store=store)
+    accepted = {**detail, **detail["summaryDTO"], "activityType": detail["activityTypeDTO"],
+                "activityName": "Accepted activity"}
+    rejected = {**accepted, "activityName": "Rejected duplicate"}
+
+    class DuplicateSource:
+        def get_activities_by_date(self, *args, **kwargs):
+            return [accepted, rejected] if failure == "import" else [rejected, accepted]
+
+        def __getattr__(self, name):
+            return getattr(source, name)
+
+    original = activity_refresh.refresh_activity
+
+    def import_activity(activity, **kwargs):
+        if failure == "import" and activity is rejected:
+            raise ValueError("Synthetic rejected duplicate")
+        return original(activity, **kwargs)
+
+    def pause(_):
+        raise ValueError("Synthetic failed pacing")
+
+    monkeypatch.setattr(activity_refresh, "refresh_activity", import_activity)
+    monkeypatch.setattr(activity_refresh.time, "sleep", pause)
+    report = activity_refresh.run(garmin=DuplicateSource(), store=store,
+                                  request_pause=0 if failure == "import" else 0.01,
+                                  output_dir=str(tmp_path))
+    assert report["by_status"] == {"refreshed": 1, "error": 1}
+    visible = gzip.decompress(store.get("summary/activities.csv"))
+    assert b"Accepted activity" in visible
+    assert b"Rejected duplicate" not in visible

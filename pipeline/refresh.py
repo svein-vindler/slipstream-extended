@@ -188,6 +188,11 @@ def run(
     morning = (request.scheduled and workflow_context is not None
                and workflow_context.get("ACTIONS_CRON_EXPRESSION") in {
                    "0 8 * * 1-5", "0 10 * * 0,6"})
+    source_only_night = (
+        request.scheduled and workflow_context is not None
+        and workflow_context.get("REFRESH_EVENT") == "schedule"
+        and workflow_context.get("ACTIONS_CRON_EXPRESSION") == "15 3 * * *"
+    )
     startup = workflow_receipt(request, workflow_context)
     startup_saved = startup is None
     data = Path(data_dir)
@@ -362,11 +367,12 @@ def run(
             else:
                 summaries = stage("refresh_summaries", lambda store: refresh_summaries.run(
                     str(data), store=store, client=provider.get(), base=base, flow_id=flow_id,
-                    night_source_checks=True))
+                    night_source_checks=True, source_only_night=source_only_night))
             stage("recent_health", lambda store: recent_health.run(
                 days=3, store=store, garmin=provider.get(),
                 night_references=not request.backfill and isinstance(summaries.get("signals"), dict),
-                heart_rate=summaries.get("signals") if not request.backfill else None))
+                heart_rate=summaries.get("signals") if not request.backfill else None,
+                source_only_night=source_only_night))
             stage("recent_body", lambda store: recent_body.run(
                 max_days=3, health_csv=(data / "health_daily.csv").read_bytes(), store=store, garmin=provider.get()))
             if request.include_granular:

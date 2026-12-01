@@ -847,7 +847,7 @@ def _validate_source(kind, day, value):
     return usable
 
 
-def source_capacity(store, requested, *, checkpoint_puts=6):
+def source_capacity(store, requested, *, checkpoint_puts=6, drain_references=True):
     """Admit bounded source work before fetch, retaining caller checkpoints."""
     if not requested or store.remaining_write_attempts <= checkpoint_puts:
         return 0
@@ -868,7 +868,7 @@ def source_capacity(store, requested, *, checkpoint_puts=6):
                     raise
 
     room, reads = remaining_periods()
-    if room < 2 and reads:
+    if drain_references and room < 2 and reads:
         refresh_pending(store, reserve_writes=checkpoint_puts)
         room, reads = remaining_periods()
     # Sleep/HRV can introduce a week and month for each newly selected day.

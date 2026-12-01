@@ -1,4 +1,4 @@
-"""Real workflow/receipt entry and source checkpoints; synthetic producer statuses.
+"""Real morning receipt entry and source checkpoints; synthetic producer statuses.
 
 The v1 full producer tests remain authoritative for product bytes and budgets.
 These cases isolate the public child-result boundary without rerunning cold365.
@@ -13,7 +13,7 @@ from test_history_baseline_integration import sdk_store
 from test_recent_night_production import DAY, NightServer, clock
 
 from pipeline import actions_receipt, refresh
-from pipeline.reference_coverage import CalendarCoverage
+from pipeline.night_baseline_refresh import QUEUE_KEY
 
 
 @pytest.fixture
@@ -30,6 +30,7 @@ def morning(monkeypatch, tmp_path):
     checkpoints = {key: value for key, value in server.objects.items() if key.startswith((
         'health/sleep/', 'health/hrv/', 'health/signals/', 'refresh/checks/v1/health/',
         'refresh/checks/v1/night/'))}
+    queue = server.objects[QUEUE_KEY]
     current = {'status': 'complete', 'windows': [7, 28, 30, 90, 365],
                'selected_remaining': 0, 'producer_publication_complete': True,
                'wholeDataVerified': False, 'products_written': 10,
@@ -38,21 +39,10 @@ def morning(monkeypatch, tmp_path):
     # execute, while expensive byte/publication paths reuse the frozen v1 proof.
     monkeypatch.setattr('pipeline.fresh_night_references.refresh_current_night',
                         lambda *args, **kwargs: copy.deepcopy(current))
-    calendar_result = {}
-    requested = []
-    # The mocked calendar producer selects no rows through the real observer.
-    # Its held/pending status still controls the parent independently of this
-    # explicitly empty selected-product scope.
-    empty_coverage = {'coverage_complete': True, 'source_partial': False,
-                      'scope': 'no_selected_calendar_products',
-                      'counts': {'planned': 0, 'requested': 0, 'published': 0, 'verified': 0},
-                      'rows': []}
+    def unexpected_history(*args, **kwargs):
+        pytest.fail('The morning job must leave the historical calendar queue to the separate operation')
 
-    def calendar(store, **kwargs):
-        requested.append(kwargs)
-        return copy.deepcopy(calendar_result)
-
-    monkeypatch.setattr('pipeline.night_baseline_refresh.refresh_pending', calendar)
+    monkeypatch.setattr('pipeline.night_baseline_refresh.refresh_pending', unexpected_history)
     actual_main = refresh.main
     observed = []
 
@@ -66,9 +56,8 @@ def morning(monkeypatch, tmp_path):
 
     monkeypatch.setattr(refresh, 'main', entry)
 
-    def invoke(value):
-        calendar_result.clear()
-        calendar_result.update(value)
+    def invoke(coverage_complete):
+        current['coverage']['coverage_complete'] = coverage_complete
         path = tmp_path / f'receipt-{len(observed)}.json'
         assert actions_receipt.main(['--workflow', 'refresh.yml', '--receipt', str(path), '--',
                                      '--workflow', '--diagnostics-file', str(tmp_path / 'diagnostics.json')]) == 0
@@ -79,13 +68,8 @@ def morning(monkeypatch, tmp_path):
         assert baseline['producer_publication_complete'] is True
         assert baseline['status'] == 'complete'
         assert baseline['coverage'] == current['coverage']
-        assert baseline['calendar_refresh'] == {**value, 'coverage': empty_coverage}
-        assert set(requested[-1]) == {'rolling_endpoints', 'coverage_observer'}
-        assert requested[-1]['rolling_endpoints'] == []
-        observer = requested[-1]['coverage_observer']
-        assert isinstance(observer, CalendarCoverage)
-        assert observer.result() == empty_coverage
-        assert calendar_result == value
+        assert baseline['calendar_refresh'] == {'status': 'not_run', 'reason': 'separate_history'}
+        assert server.objects[QUEUE_KEY] == queue
         assert source.calls == original_calls
         assert all(server.objects[key] == value for key, value in checkpoints.items())
         return report, receipt
@@ -93,27 +77,19 @@ def morning(monkeypatch, tmp_path):
     return invoke
 
 
-@pytest.mark.parametrize('calendar,expected', [
-    ({'status': 'held', 'closed_pending': 1, 'held_periods': 1}, 'partial'),
-    ({'status': 'bounded_pending', 'closed_pending': 1}, 'partial'),
-    ({'status': 'complete', 'closed_pending': 0}, 'complete'),
-    ({'status': 'waiting_until_close', 'closed_pending': 0, 'deferred_open': 2}, 'complete'),
-    ({'status': 'bounded_pending', 'closed_pending': 7,
-      'rolling_eligible_remaining': {'hr': {'28': {'count': 5}}},
-      'discovery_eligible_remaining': {'count': 2}}, 'complete'),
-    ({'status': 'held', 'closed_pending': 7, 'held_periods': 7,
-      'rolling_eligible_remaining': {'hr': {'28': {'count': 5}}},
-      'discovery_eligible_remaining': {'count': 2}}, 'complete'),
+@pytest.mark.parametrize('coverage_complete,expected', [
+    (False, 'partial'),
+    (True, 'complete'),
 ])
-def test_requested_closed_calendar_controls_parent_and_receipt_only(morning, calendar, expected):
-    report, receipt = morning(calendar)
+def test_current_coverage_controls_parent_and_receipt(morning, coverage_complete, expected):
+    report, receipt = morning(coverage_complete)
     assert report['status'] == expected
     assert receipt['data_outcome'] == expected
     assert receipt['native_exit'] == 0 and receipt['command_outcome'] == 'success'
 
 
-def test_held_calendar_resume_preserves_acknowledged_sources_and_complete_day_products(morning):
-    first, receipt = morning({'status': 'held', 'closed_pending': 1, 'held_periods': 1})
+def test_morning_resume_keeps_acknowledged_sources_and_never_drains_calendar(morning):
+    first, receipt = morning(False)
     assert first['status'] == receipt['data_outcome'] == 'partial'
-    second, receipt = morning({'status': 'complete', 'closed_pending': 0})
+    second, receipt = morning(True)
     assert second['status'] == receipt['data_outcome'] == 'complete'
