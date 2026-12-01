@@ -77,7 +77,7 @@ def test_actual_workflow_entry_morning_publishes_current_references_and_reuses_c
     assert reference['windows'] == [7, 28, 30, 90, 365]
     assert reference['selected_remaining'] == 0 and reference['producer_publication_complete']
     assert reference['wholeDataVerified'] is False
-    assert 'calendar_refresh' in reference
+    assert reference['calendar_refresh'] == {'status': 'not_run', 'reason': 'separate_history'}
     assert not (tmp_path / 'data').exists()
     original = list(source.calls)
     again = refresh.main(store_factory=lambda: sdk_store(server), login=lambda: source)
@@ -153,7 +153,7 @@ def test_morning_interrupt_after_source_checkpoints_resumes_without_source_repla
     assert result['stages'][0]['baseline_refresh']['selected_remaining'] == 0
 
 
-def test_actual_night_entry_keeps_ordinary_incremental_general_pipeline(monkeypatch, tmp_path):
+def test_actual_night_entry_stores_sources_and_defers_reference_products(monkeypatch, tmp_path):
     clock(monkeypatch)
     for key, value in {'GITHUB_EVENT_NAME':'schedule', 'REFRESH_EVENT':'schedule',
                        'ACTIONS_CRON_EXPRESSION':'15 3 * * *', 'GITHUB_RUN_ID':'503',
@@ -168,3 +168,47 @@ def test_actual_night_entry_keeps_ordinary_incremental_general_pipeline(monkeypa
     assert (tmp_path / 'data/activities.csv').exists()
     assert (tmp_path / 'data/health_daily.csv').exists()
     assert not any(key.startswith('backfill/') for key in server.objects)
+    assert result['stages'][2]['baseline_refresh'] == {'status': 'not_run', 'reason': 'separate_morning'}
+    assert not any(key.startswith('health/night-products/v1/baseline/') for key in server.objects)
+    assert f'refresh/checks/v1/health/signals/{DAY}.json' in server.objects
+    assert f'refresh/checks/v1/night/{DAY}.json' in server.objects
+    for stream in ('activities', 'health'):
+        assert f'refresh/checks/v1/summary/{stream}/reconciliation.json' in server.objects
+
+
+@pytest.mark.parametrize('morning', [False, True])
+def test_saturated_source_admission_preserves_the_historical_queue(monkeypatch, morning):
+    from pipeline import night_baseline_refresh, night_followup, recent_health
+    from pipeline.health_sync import store_day
+
+    clock(monkeypatch)
+    monkeypatch.setenv('GITHUB_EVENT_NAME', 'schedule')
+    server, source = NightServer(), GeneralGarmin()
+    store = sdk_store(server)
+    previous = '2026-09-23'
+    store_day(store, 'hrv', previous, source.get_hrv_data(previous))
+    queue_key = night_baseline_refresh.QUEUE_KEY
+    original = server.objects[queue_key]
+    limit = len(json.loads(original[0])['pending'])
+    assert limit >= 2
+    monkeypatch.setattr(night_baseline_refresh, 'MAX_PENDING', limit)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('The full-queue admission must defer the separate historical refresh')
+
+    monkeypatch.setattr(night_baseline_refresh, 'refresh_pending', forbidden)
+    monkeypatch.setattr(source, 'get_sleep_data', forbidden)
+    monkeypatch.setattr(source, 'get_hrv_data', forbidden)
+    if morning:
+        result = night_followup.run_morning(store=store, login=lambda: source)
+        assert result['baseline_refresh']['status'] == 'bounded_pending'
+        assert result['baseline_refresh']['selected_remaining'] == 10
+    else:
+        result = recent_health.run(days=1, store=store, garmin=source, night_references=True,
+                                   source_only_night=True)
+        assert result['baseline_refresh'] == {'status': 'not_run', 'reason': 'separate_morning'}
+    assert result['status'] == 'partial'
+    assert all(stream['days_checked'] == 0 and stream['days_deferred'] == 1
+               for stream in result['streams'].values())
+    assert server.objects[queue_key] == original
+    assert not any(key.startswith('health/night-products/v1/baseline/') for key in server.objects)

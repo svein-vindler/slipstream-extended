@@ -293,10 +293,12 @@ def _promote_legacy(store, snapshot, manifest, pair, stored_pair):
     return R2ObjectSnapshot(raw, receipt.revision, "application/json", None), promoted
 
 
-def _publish_existing(pair, *, store, previous, manifest, old_pair, stored_pair, created):
+def _publish_existing(pair, *, store, previous, manifest, old_pair, stored_pair, created,
+                      preserve_unchanged_generation=False):
     previous, manifest = _promote_legacy(store, previous, manifest, old_pair, stored_pair)
     _assert_same_parent(store, previous)
-    if created.astimezone(timezone.utc).date().isoformat() == manifest["snapshot_date"] and pair == old_pair:
+    same_day = created.astimezone(timezone.utc).date().isoformat() == manifest["snapshot_date"]
+    if pair == old_pair and (same_day or preserve_unchanged_generation):
         for name, _ in FILES:
             _compatibility_copy(store, f"summary/{name}", stored_pair[name])
         _assert_same_parent(store, previous)
@@ -429,7 +431,7 @@ def restore_report(data_dir, store):
 
 
 def publish_derived(data_dir, *, store, base: RestoredBaseProof | VerifiedEmptyDerivedBaseProof,
-                    flow_id: str, generated_at=None):
+                    flow_id: str, generated_at=None, preserve_unchanged_generation=False):
     """A normal update cannot reread/rebind a newer target as its input base."""
     if isinstance(base, VerifiedEmptyDerivedBaseProof):
         _validate_empty(data_dir, store, base, flow_id)
@@ -444,7 +446,8 @@ def publish_derived(data_dir, *, store, base: RestoredBaseProof | VerifiedEmptyD
         raise SummaryUnverified()
     return _publish_existing(_local_pair(data_dir), store=store, previous=base.manifest_snapshot,
                              manifest=manifest, old_pair=old_pair, stored_pair=stored_pair,
-                             created=generated_at or datetime.now(timezone.utc))
+                             created=generated_at or datetime.now(timezone.utc),
+                             preserve_unchanged_generation=preserve_unchanged_generation)
 
 
 def prepare_normal_base(data_dir, *, store, flow_id, base=None, allow_direct_initial=False):

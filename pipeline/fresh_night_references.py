@@ -55,8 +55,9 @@ def refresh_current_night(store, wake_date, *, now=None, folder=None):
         return {"status": "not_run_not_current", "selected_remaining": 10}
     if not _stored_current_night(store, wake_date, instant):
         return {"status": "bounded_pending", "selected_remaining": 10, "reason": "sources_pending"}
-    night = NativeNightReader(store, timezone=str(calendar)).night(wake_date)
-    days = night["channels"]["heart_rate"]["source_dates"]
+    # The date plan uses sleep and context. The checks below read pulse
+    # against its receipt, and the bulk producer validates the full sources.
+    days = NativeNightReader(store, timezone=str(calendar)).heart_rate_source_dates(wake_date)
     if not days or any(_checked_heart_rate(store, day, wake_date, instant, calendar) is None
                        for day in days):
         return {"status": "bounded_pending", "selected_remaining": 10, "reason": "sources_pending"}

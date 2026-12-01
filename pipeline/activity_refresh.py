@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import ExitStack
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
+from uuid import uuid4
 
+from . import summary_publication
 from .activity_backfill import is_job_stopping_error, is_supported_activity
 from .granular import activity_prefix, activity_type, json_bytes, sha256
 from .granular_export import activity_artifact_keys, export_activity
 from .measurements import measured_component
 from .output_privacy import SafeArgumentParser, log_report, safe_cli
 from .r2_store import R2BudgetError, R2Store
-from .sources.garmin import _login
+from .sources.garmin import _login, activity_from_summary
+from .writer import write_dataset
 
 MAX_LOOKBACK_DAYS = 90
 MAX_ACTIVITIES_PER_RUN = 50
@@ -202,6 +207,46 @@ def _refresh_running_coach(activity, result, *, store, existing_keys):
     result["coach_reused"] = activity_id in plan.get("reused_sources", {})
 
 
+def _refresh_activities(activities, *, garmin, store, existing_keys, output, force, request_pause):
+    results = []
+    for index, activity in enumerate(activities):
+        try:
+            result = refresh_activity(
+                activity,
+                garmin=garmin,
+                store=store,
+                existing_keys=existing_keys,
+                output=output,
+                force=force,
+            )
+            if request_pause and index + 1 < len(activities):
+                time.sleep(request_pause)
+        except R2BudgetError:
+            raise
+        except Exception as exc:
+            from .failure_diagnostics import log_failure
+
+            log_failure(exc, stage="activity_refresh")
+            if is_job_stopping_error(exc):
+                raise RuntimeError(
+                    "Garmin service or authentication error; stopping activity "
+                    "change detection"
+                ) from exc
+            results.append({
+                "id": str(activity.get("activityId") or ""),
+                "status": "error",
+                "error": str(exc),
+            })
+        else:
+            # Target the imported prefix, including unfinished/reusable Coach
+            # work on unchanged artifacts. A summary CSV may not contain it yet.
+            # Failures here retain the CLI's nonzero exit instead of becoming
+            # an apparently successful artifact-only refresh.
+            _refresh_running_coach(activity, result, store=store, existing_keys=existing_keys)
+            results.append(result)
+    return results
+
+
 def run(
     *,
     lookback_days: int = 30,
@@ -251,41 +296,30 @@ def run(
             activity for activity in activities if is_supported_activity(activity)
         ][:max_activities]
 
-    results = []
-    for index, activity in enumerate(activities):
-        try:
-            results.append(refresh_activity(
-                activity,
-                garmin=garmin,
-                store=store,
-                existing_keys=existing_keys,
-                output=output,
-                force=force,
-            ))
-            if request_pause and index + 1 < len(activities):
-                time.sleep(request_pause)
-        except R2BudgetError:
-            raise
-        except Exception as exc:
-            from .failure_diagnostics import log_failure
-
-            log_failure(exc, stage="activity_refresh")
-            if is_job_stopping_error(exc):
-                raise RuntimeError(
-                    "Garmin service or authentication error; stopping activity "
-                    "change detection"
-                ) from exc
-            results.append({
-                "id": str(activity.get("activityId") or ""),
-                "status": "error",
-                "error": str(exc),
-            })
-        else:
-            # Target the imported prefix, including unfinished/reusable Coach
-            # work on unchanged artifacts. A summary CSV may not contain it yet.
-            # Failures here retain the CLI's nonzero exit instead of becoming
-            # an apparently successful artifact-only refresh.
-            _refresh_running_coach(activity, results[-1], store=store, existing_keys=existing_keys)
+    summaries = {}
+    if not activity_id:
+        for index, raw in enumerate(activities):
+            if raw.get("activityId"):
+                row = activity_from_summary(raw)
+                if row.start is not None:
+                    summaries[index] = row
+    with ExitStack() as stack:
+        if summaries:
+            data = stack.enter_context(TemporaryDirectory(prefix="activity-summary-"))
+            flow_id = uuid4().hex
+            base = summary_publication.restore_with_base(data, store, flow_id=flow_id).base
+        results = _refresh_activities(activities, garmin=garmin, store=store, existing_keys=existing_keys,
+                                     output=output, force=force, request_pause=request_pause)
+        if summaries:
+            # Include unchanged artifacts so an interrupted summary commit can
+            # be completed on a subsequent run without another FIT/TCX export.
+            completed = [row for index, row in summaries.items()
+                         if results[index]["status"] in {"refreshed", "baseline", "unchanged"}]
+            if completed:
+                write_dataset(completed, data, preserve_existing=True)
+                summary_publication.publish_derived(
+                    data, store=store, base=base, flow_id=flow_id, preserve_unchanged_generation=True,
+                )
 
     counts: dict[str, int] = {}
     for result in results:

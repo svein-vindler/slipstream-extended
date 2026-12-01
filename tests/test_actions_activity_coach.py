@@ -1,4 +1,4 @@
-"""Activity CLI imports and analyzes new runs without waiting for the summary CSV."""
+"""Activity CLI imports and analyzes new runs and publishes their summary rows."""
 
 import gzip
 import json
@@ -8,8 +8,10 @@ import pytest
 from botocore.awsrequest import AWSResponse
 from test_activity_refresh_runtime import Raw
 from test_activity_refresh_runtime import runtime as runtime
+from test_activity_refresh_runtime import wire as wire
 
-from pipeline import activity_refresh
+from pipeline import activity_refresh, summary_export
+from pipeline.writer import write_dataset
 
 
 def add_profile(store):
@@ -34,7 +36,7 @@ def cli(runtime, monkeypatch, tmp_path):
     class RecentSDK:
         def get_activities_by_date(self, start, end, *, sortorder):
             assert sortorder == "desc"
-            return [detail]
+            return [{**detail, **detail["summaryDTO"], "activityType": detail["activityTypeDTO"]}]
 
         def __getattr__(self, name):
             return getattr(source, name)
@@ -55,13 +57,17 @@ def analysis(store):
 
 
 @pytest.mark.parametrize("event", ["schedule", "workflow_dispatch"])
-def test_cli_new_activity_gets_coach_without_waiting_for_summary_csv(cli, monkeypatch, event):
+def test_cli_new_activity_gets_coach_and_a_summary_row(cli, monkeypatch, tmp_path, event):
     detail, store, _, invoke = cli
     monkeypatch.setenv("GITHUB_EVENT_NAME", event)
     detail["summaryDTO"]["movingDuration"] = 1700
+    seed = tmp_path / "seed"
+    write_dataset([], str(seed))
+    (seed / "health_daily.csv").write_bytes(b"Date,Weight KG\n")
+    summary_export.run(str(seed), store=store)
     add_profile(store)
     report = invoke(automatic=True)
-    assert "summary/activities.csv" not in store.list_keys("summary/")
+    assert b"garmin-123," in gzip.decompress(store.get("summary/activities.csv"))
     assert report["activities"][0]["coach_status"] == "ready"
     result = analysis(store)
     assert result["activity"]["date"] == "2027-01-01"

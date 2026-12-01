@@ -15,21 +15,34 @@ repair never logs into Garmin. Explicit historical date/year inputs remain
 available; year imports run newest first. Historical work is never inferred from
 a normal chat request.
 
-`refresh.yml` runs ordinary incremental refresh daily at 03:15 Europe/Oslo.
+`refresh.yml` runs the source-only night refresh daily at 03:15 Europe/Oslo.
+An established summary uses the existing 7-day activities lookback and
+three-day health window. The inclusive activity endpoint includes today's date.
+Initial or structurally missing summaries retain their existing wider windows.
+The night job stores verified source data, retains invalidations, and reports
+reference publication as deferred to the morning. Run
+`python -m pipeline.refresh_summaries --force-reconcile` explicitly for wide
+summary reconciliation (30-day activity lookback and fourteen health dates).
 Its other scheduled entry runs one bounded morning flow at 08:00 Monday-Friday
 or 10:00 Saturday-Sunday. The existing `--workflow` entry selects this flow from
 `REFRESH_EVENT` and `ACTIONS_CRON_EXPRESSION`; manual inputs keep their meanings.
 Morning work ensures the required daily HR source before strict night readers,
 then refreshes sleep, HRV and night pulse using the existing source/R2 proofs
 and `night_followup` engine. It prepares fresh-current HR/HRV references for
-7/28/30/90/365 days, preserving the bounded week/month tail without starting
-a full historical reference queue. Garmin-not-ready remains pending/partial
+7/28/30/90/365 days. The morning report marks historical calendar work as
+separate and reports current data coverage independently. For intentional
+stored-only calendar processing, use the existing bounded
+`night_baseline_refresh.refresh_pending(store, rolling_endpoints=[])` call
+with the configured health timezone. Garmin-not-ready remains pending/partial
 with good stored data preserved; authentication, schema and transport failures
 still fail the command.
 
-`activity-refresh.yml` checks changed activities at 12:00 and 18:00 Europe/Oslo,
-including targeted Coach Input from the imported activity prefix without waiting for
-a later summary CSV. Pending profile/artifact work stays partial. Repeat runs
+`activity-refresh.yml` checks changed activities at 12:00 and 18:00 Europe/Oslo.
+It builds targeted Coach Input from the imported activity prefix and publishes
+the successful recent activity rows into the existing verified summary pair.
+The summary uses the same Garmin list response. An interrupted summary
+publication can finish on a later check with unchanged FIT/TCX files. Pending
+profile/artifact work stays partial. Repeat runs
 retain the bounded metadata freshness check and reuse unchanged FIT/TCX and
 already-current analyses. This activity entry no longer performs night follow-up. Public historical and Coach workflows retain
 their independently configured schedules and manual entries for initial import,

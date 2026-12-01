@@ -90,25 +90,49 @@ def test_invalid_reconciliation_checkpoint_is_due_only_for_affected_scope(enviro
 
 
 @pytest.mark.parametrize("filename", ["activities.csv", "health_daily.csv"])
-def test_missing_local_dataset_forces_only_its_wide_window(environment, filename):
+@pytest.mark.parametrize("source_only_night", [False, True])
+def test_missing_local_dataset_forces_only_its_wide_window(environment, filename, source_only_night):
     _, _, root, refresh = environment
     refresh()
     (root / filename).unlink()
-    result = refresh()
-    assert result["windows"]["activities" if filename == "activities.csv" else "health"]["mode"] == "reconciliation"
+    result = refresh(source_only_night=source_only_night)
+    affected, unaffected = ("activities", "health") if filename == "activities.csv" else ("health", "activities")
+    assert result["windows"][affected]["mode"] == "reconciliation"
+    assert result["windows"][unaffected]["mode"] == "recent"
+
+
+@pytest.mark.parametrize("missing_checkpoint", [False, True])
+def test_established_night_uses_recent_windows_without_a_fresh_wide_checkpoint(environment, missing_checkpoint):
+    storage, _, _, refresh = environment
+    refresh()
+    wide_keys = [checkpoint_key(stream) for stream in ("activities", "health")]
+    if missing_checkpoint:
+        for key in wide_keys:
+            del storage.objects[key]
+    wide_before = {key: storage.objects.get(key) for key in wide_keys}
+    storage.reset()
+    result = refresh(now=NOW + timedelta(days=2), source_only_night=True)
+    assert result["windows"] == {
+        "activities": {"mode": "recent", "calendar_days": 8, "source_checked": True},
+        "health": {"mode": "recent", "calendar_days": 3, "source_checked": True},
+    }
+    assert {key: storage.objects.get(key) for key in wide_keys} == wide_before
+    assert all(key not in storage.reads for key in wide_keys)
+    assert "baseline_refresh" not in result["signals"]
 
 
 def test_force_recovery_and_older_edits_are_picked_up_only_by_due_reconciliation(environment):
     _, sdk, root, refresh = environment
     refresh()
     sdk.edits[(NOW - timedelta(days=10)).date().isoformat()] = 1234
-    refresh(now=NOW + timedelta(minutes=1))
+    refresh(now=NOW + timedelta(minutes=1), source_only_night=True)
     def value():
         rows = list(csv.DictReader(StringIO((root / "health_daily.csv").read_text())))
         return next(row["Steps"] for row in rows if row["Date"] == (NOW - timedelta(days=10)).date().isoformat())
     assert value() == "1000"
     result = refresh(now=NOW + timedelta(minutes=2), force_reconcile=True)
-    assert result["windows"]["health"]["mode"] == "reconciliation" and value() == "1234"
+    assert all(window["mode"] == "reconciliation" for window in result["windows"].values())
+    assert value() == "1234"
 
 
 @pytest.mark.parametrize("failure", [ValueError("PRIVATE_MESSAGE"), None, "bad shape"])
