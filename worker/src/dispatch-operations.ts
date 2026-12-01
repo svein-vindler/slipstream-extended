@@ -44,7 +44,8 @@ export type DispatchIdentity = { operation_id: string; owner_key: string; owner_
 export type DispatchClaim = { claim_id: string; claim_revision: number;
   intent: "initial" | "shared" | "status" | "terminal_inspection" | "overlap_reconcile"; run_get_limit: number; run_gets_used: number;
   receipt_used: boolean; report_used: boolean; diagnostics_used: boolean;
-  status_actor?: string; status_run_reserved?: boolean };
+  status_actor?: string; status_run_reserved?: boolean; startup_check?: true };
+export type DispatchReadKind = "run" | "receipt" | "report" | "diagnostics" | "startup_run" | "startup_jobs";
 export type DispatchBinding = { run_id: number; repository: string; workflow: string; ref: string;
   source_sha: string; correlation_source: string; coverage: DispatchDescriptor };
 const bindingSchema = z.strictObject({ run_id: z.number().int().safe().positive(),
@@ -75,7 +76,10 @@ const claimSchema = z.strictObject({ claim_id: z.uuid(), claim_revision: z.numbe
   intent: z.enum(["initial", "shared", "status", "terminal_inspection", "overlap_reconcile"]), run_get_limit: z.number().int().min(1).max(5),
   run_gets_used: z.number().int().min(0).max(5), receipt_used: z.boolean(), report_used: z.boolean(), diagnostics_used: z.boolean(),
   status_actor: z.string().min(1).max(128).optional(), status_run_reserved: z.boolean().optional(),
-}).refine(value => value.run_gets_used <= value.run_get_limit);
+  startup_check: z.literal(true).optional(),
+}).refine(value => value.run_gets_used <= value.run_get_limit)
+  .refine(value => !value.startup_check || value.run_get_limit === 2
+    && (value.intent === "terminal_inspection" || value.intent === "overlap_reconcile"));
 const operationSchema = z.strictObject({ operation_id: z.uuid(), owner_key: z.string().min(1).max(360), owner_token: z.uuid(),
   contract_version: z.literal(1), revision: z.number().int().safe().nonnegative(),
   origin: z.enum(["targeted_activity", "targeted_night", "targeted_repair", "general"]),
@@ -94,7 +98,8 @@ const operationSchema = z.strictObject({ operation_id: z.uuid(), owner_key: z.st
   .refine(value => value.read_claim?.intent !== "terminal_inspection" || value.terminal_inspection_used === true)
   .refine(value => !value.overlap_reconcile_used || value.origin !== "general"
     && value.startup_receipt != null && value.verified_binding != null)
-  .refine(value => value.read_claim?.intent !== "overlap_reconcile" || value.overlap_reconcile_used === true)
+  .refine(value => value.read_claim?.intent !== "overlap_reconcile" || value.overlap_reconcile_used === true
+    || value.read_claim.startup_check === true)
   .refine(value => !value.startup_receipt || receiptMatches(value, value.descriptor, value.startup_receipt)
     && value.candidate_run_id === value.startup_receipt.run_id
     && (!value.verified_binding || value.verified_binding.source_sha === value.startup_receipt.source.source_sha))
@@ -290,6 +295,7 @@ export class DispatchOperations {
     const op = this.current(identity);
     if (!op || !this.owns(op) || op.read_claim || op.evidence_conflict || !("startup_receipt" in op)) return { acquired: false, operation: op };
     let limit: number;
+    let startupCheck = false;
     if (op.origin === "general") {
       if (intent === "shared" || intent === "terminal_inspection" || intent === "overlap_reconcile") return { acquired: false, operation: op };
       if (intent === "initial") {
@@ -316,12 +322,18 @@ export class DispatchOperations {
         scope: string; kind: string; run_id: number | null; request: string }>(
         "SELECT polls, expires_at, state, scope, kind, run_id, request FROM fresh_jobs WHERE request_id = ?", op.operation_id).toArray()[0];
       if (!job || job.state !== "active") return { acquired: false, operation: op };
+      let request: { requestedAt?: unknown; kind?: unknown; date?: unknown; activityId?: unknown; newExpected?: unknown } | undefined;
+      try { request = JSON.parse(job.request); } catch { /* Legacy or unknown request. */ }
+      const requestedAt = request?.requestedAt;
+      const admittedAt = job.expires_at - 2 * 60 * 60_000;
+      const startupCandidate = op.dispatch_state === "candidate" && op.descriptor !== null
+        && op.startup_receipt === null && op.candidate_run_id !== null && op.candidate_run_id === job.run_id
+        && Number.isSafeInteger(admittedAt) && admittedAt >= 0 && requestedAt === admittedAt;
+      startupCheck = startupCandidate && (job.polls === 3 || nowMs >= job.expires_at)
+        && (intent === "terminal_inspection" || intent === "overlap_reconcile");
       if (intent === "overlap_reconcile") {
-        // A new explicit sync request may recheck one already-verified job.
+        // Recheck a verified job or a direct candidate whose startup window ended.
         // Spacing and a shared daily budget admit reads, never release by age.
-        let request: { requestedAt?: unknown; kind?: unknown; date?: unknown; activityId?: unknown; newExpected?: unknown } | undefined;
-        try { request = JSON.parse(job.request); } catch { /* Unknown request stays held. */ }
-        const requestedAt = request?.requestedAt;
         const date = request?.date, activityId = request?.activityId;
         const newExpected = request?.newExpected === undefined ? false : request.newExpected;
         const validRequest = request?.kind === job.kind
@@ -342,7 +354,6 @@ export class DispatchOperations {
               && (activityId === undefined || activityId === descriptor.activity_id)
             : descriptor.scope === originalScope && (date ?? null) === descriptor.date
               && (activityId ?? null) === descriptor.activity_id);
-        const admittedAt = job.expires_at - 2 * 60 * 60_000;
         let originalTimeProven = typeof requestedAt === "number" && requestedAt === admittedAt;
         if (!originalTimeProven && typeof requestedAt === "number" && Number.isSafeInteger(requestedAt)
           && requestedAt >= 0 && requestedAt <= admittedAt) {
@@ -356,13 +367,14 @@ export class DispatchOperations {
             && Number.isSafeInteger(lease.expires_at)
             && lease.expires_at - (repair ? 60_000 : 5 * 60_000) === admittedAt);
         }
-        if (!Number.isInteger(job.polls) || job.polls < 1 || job.polls > 3 || !actorKey || actorKey.length > 128
-          || op.dispatch_state !== "verified_active" || !op.startup_receipt || !op.verified_binding
+        const verifiedActive = op.dispatch_state === "verified_active" && op.startup_receipt !== null
+          && op.verified_binding !== null && op.verified_binding.run_id === op.candidate_run_id;
+        if (!Number.isInteger(job.polls) || job.polls < (startupCheck ? 0 : 1) || job.polls > 3
+          || !actorKey || actorKey.length > 128 || !startupCheck && !verifiedActive
           || typeof requestedAt !== "number" || !Number.isSafeInteger(requestedAt) || requestedAt < 0
           || !Number.isSafeInteger(job.expires_at) || !originalTimeProven || nowMs < admittedAt
           || !validRequest || job.scope !== originalScope || !descriptorMatches
           || op.owner_key !== "targeted:" + job.scope || job.run_id !== op.candidate_run_id
-          || op.verified_binding.run_id !== op.candidate_run_id
           || op.origin !== (repair ? "targeted_repair" : job.kind === "night" ? "targeted_night" : "targeted_activity"))
           return { acquired: false, operation: op };
         const keys = ["targeted-poll:" + op.operation_id, "refresh-status-op:" + actorKey + ":" + op.operation_id,
@@ -380,9 +392,9 @@ export class DispatchOperations {
           retryAfterMs: budget.retryAfterMs, reason: budget.reason };
         for (const key of keys) if (!reserveStatus(key, nowMs, 25_000)) throw new Error("Overlap admission changed.");
         // Backward-compatible historical marker, not a permanent one-shot gate.
-        op.overlap_reconcile_used = true;
+        if (!startupCheck) op.overlap_reconcile_used = true;
       } else if (intent === "terminal_inspection") {
-        if (job.polls !== 3 || op.terminal_inspection_used || !actorKey || actorKey.length > 128
+        if (job.polls !== 3 && !startupCheck || op.terminal_inspection_used || !actorKey || actorKey.length > 128
           || !op.descriptor || op.descriptor.scope !== job.scope || op.descriptor.mode !== job.kind
           || op.owner_key !== "targeted:" + job.scope || job.run_id !== op.candidate_run_id
           || (job.kind === "night" ? op.origin !== "targeted_night"
@@ -397,8 +409,6 @@ export class DispatchOperations {
         // the existing lease table to space actual observations, even when the
         // dispatch itself was slow. Early callers spend no ticket/start no I/O.
         // No new operation schema; legacy requests retain existing admission.
-        let requestedAt: unknown;
-        try { requestedAt = JSON.parse(job.request)?.requestedAt; } catch { /* Legacy request. */ }
         if (typeof requestedAt === "number" && Number.isSafeInteger(requestedAt) && requestedAt >= 0) {
           const key = "targeted-poll:" + op.operation_id;
           const lease = this.storage.sql.exec<{ expires_at: number }>(
@@ -409,12 +419,13 @@ export class DispatchOperations {
         }
         this.storage.sql.exec("UPDATE fresh_jobs SET polls = polls + 1 WHERE request_id = ? AND polls < 3", op.operation_id);
       }
-      limit = intent === "overlap_reconcile" || nowMs >= job.expires_at ? 1 : 2;
+      limit = startupCheck ? 2 : intent === "overlap_reconcile" || nowMs >= job.expires_at ? 1 : 2;
     }
     const previous = op.revision++;
     op.read_claim = { claim_id: crypto.randomUUID(), claim_revision: op.revision, intent,
       run_get_limit: limit, run_gets_used: 0,
       receipt_used: false, report_used: false, diagnostics_used: false,
+      ...(startupCheck ? { startup_check: true } : {}),
       ...(op.origin === "general" && intent === "status" ? {
         status_actor: actorKey, status_run_reserved: op.candidate_run_id !== null,
       } : {}) };
@@ -422,12 +433,16 @@ export class DispatchOperations {
   }
 
   take(identity: DispatchIdentity, claim: DispatchClaim, expectedRevision: number,
-    kind: "run" | "receipt" | "report" | "diagnostics"): DispatchOperation | null {
+    kind: DispatchReadKind): DispatchOperation | null {
     const op = this.current(identity);
     if (!op || !this.owns(op) || op.evidence_conflict || op.revision !== expectedRevision || !op.read_claim
       || op.read_claim.claim_id !== claim.claim_id || op.read_claim.claim_revision !== claim.claim_revision) return null;
     const owned = op.read_claim;
-    if (kind === "run") {
+    if (kind === "startup_run" || kind === "startup_jobs") {
+      if (!owned.startup_check || !owned.receipt_used || op.startup_receipt !== null
+        || owned.run_gets_used !== (kind === "startup_run" ? 0 : 1)) return null;
+      owned.run_gets_used++;
+    } else if (kind === "run") {
       if (owned.run_gets_used >= owned.run_get_limit || !op.startup_receipt
         || op.origin === "general" && owned.intent === "status" && !owned.status_run_reserved) return null;
       if (op.origin === "general" && owned.intent === "initial") {
@@ -490,9 +505,13 @@ export class DispatchOperations {
     // An old GET may close only its own still-current claim, never commit data.
     if (expectedRevision === op.revision && evidence !== null && !op.evidence_conflict) {
       const parsed = dispatchReadEvidenceSchema.safeParse(evidence);
-      if (parsed.success && parsed.data.binding && op.descriptor && op.startup_receipt) {
+      const startupFailure = parsed.success && parsed.data.status === "completed"
+        && parsed.data.conclusion === "startup_failure" && parsed.data.binding?.correlation_source === "direct_ack"
+        && op.dispatch_state === "candidate" && op.startup_receipt === null && op.read_claim.startup_check
+        && op.read_claim.receipt_used && op.read_claim.run_gets_used === 2;
+      if (parsed.success && parsed.data.binding && op.descriptor && (op.startup_receipt || startupFailure)) {
         const observed = parsed.data, binding = observed.binding!;
-        const matches = binding.source_sha === op.startup_receipt.source.source_sha
+        const matches = (startupFailure || binding.source_sha === op.startup_receipt?.source.source_sha)
           && observed.run_id === op.candidate_run_id && binding.run_id === observed.run_id
           && binding.repository === op.descriptor.repository && binding.workflow === op.descriptor.workflow
           && binding.ref === op.descriptor.ref && JSON.stringify(binding.coverage) === JSON.stringify(op.descriptor)

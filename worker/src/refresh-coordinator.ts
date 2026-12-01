@@ -1,5 +1,6 @@
 import { COACH_PROFILE_CAPACITY, COACH_PROFILE_SLOT_PREFIX } from "./coach-profile-capacity";
-import { DispatchOperations, type DispatchDescriptor, type DispatchIdentity, type DispatchClaim, type DispatchOperation } from "./dispatch-operations";
+import { DispatchOperations, type DispatchDescriptor, type DispatchIdentity, type DispatchClaim, type DispatchOperation,
+  type DispatchReadKind } from "./dispatch-operations";
 import type { DispatchPostOutcome } from "./github";
 import { DurableObject } from "cloudflare:workers";
 
@@ -72,7 +73,7 @@ export class RefreshCoordinator extends DurableObject<Env> {
     return this.ctx.storage.transactionSync(() => this.dispatch.beginGeneral(token, descriptor, nowMs));
   }
   takeDispatchRead(identity: DispatchIdentity, claim: DispatchClaim, expectedRevision: number,
-    kind: "run" | "receipt" | "report" | "diagnostics", _nowMs: number) {
+    kind: DispatchReadKind, _nowMs: number) {
     return this.ctx.storage.transactionSync(() => this.dispatch.take(identity, claim, expectedRevision, kind));
   }
   mergeDispatchPost(identity: DispatchIdentity, outcome: DispatchPostOutcome, nowMs: number) {

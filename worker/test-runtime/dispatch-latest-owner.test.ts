@@ -99,6 +99,71 @@ const RUN = { id: 55, status: "completed", conclusion: "success", event: "workfl
   path: ".github/workflows/refresh.yml", created_at: new Date(NOW).toISOString(),
   updated_at: new Date(NOW).toISOString(), html_url: "https://github.com/synthetic/slipstream/actions/runs/55" };
 
+it.each(["status", "overlap", "assigned", "ran", "rerun", "foreign", "unknown", "active", "multiple"] as const)(
+  "settles only a confirmed pre-runner GitHub failure through %s", async scenario => {
+    const started = NOW - 3 * 60 * 60_000;
+    const selected = scenario === "status" ? { ...descriptor, mode: "activity" as const,
+      scope: `activity/${DAY}/latest/new`, new_expected: true, components: ["activity_files", "coach_input", "context"] }
+      : descriptor;
+    const begun = await coordinator.beginFresh(selected.scope, selected.mode,
+      JSON.stringify({ kind: selected.mode, date: DAY, newExpected: selected.new_expected, requestedAt: started }),
+      started, false, selected);
+    const id = begun.job!.request_id;
+    const identity = { operation_id: id, owner_key: "targeted:" + selected.scope, owner_token: id };
+    await coordinator.mergeDispatchPost(identity, { kind: "ack_candidate", run_id: 55 }, started);
+    for (let poll = 1; poll <= 3; poll++) {
+      const time = started + poll * 26_000;
+      const read = await coordinator.claimDispatchRead(identity, "status", "synthetic-actor", time);
+      expect(read.acquired).toBe(true);
+      await coordinator.finishDispatchRead(identity, read.claim!, read.operation!.revision, null, time);
+    }
+    const head = "a".repeat(40);
+    const source = { repository: { full_name: descriptor.repository },
+      head_repository: { full_name: descriptor.repository }, head_branch: "main", head_sha: head };
+    const run = { ...RUN, ...source, run_attempt: scenario === "rerun" ? 2 : 1,
+      status: scenario === "active" ? "in_progress" : "completed", conclusion: scenario === "active" ? null : "failure",
+      created_at: new Date(started + 1000).toISOString(), updated_at: new Date(started + 5000).toISOString() };
+    const job = { id: 56, name: "refresh", run_id: scenario === "foreign" ? 99 : 55, run_attempt: 1,
+      head_sha: head, status: "completed", conclusion: "failure", runner_id: scenario === "assigned" ? 17 : 0,
+      runner_name: scenario === "assigned" ? "runner" : "", steps: scenario === "ran" ? [{ name: "Setup" }] : [] };
+    provider = async (input, init) => {
+      const url = new URL(String(input));
+      if (init?.method === "POST" && scenario === "overlap") return new Response(null, { status: 422 });
+      expect(init?.method).toBe("GET");
+      if (url.pathname.endsWith("/runs/55")) return Response.json(run);
+      expect(url.pathname).toMatch(/\/runs\/55\/jobs$/);
+      return scenario === "unknown" ? new Response(null, { status: 503 })
+        : Response.json({ total_count: scenario === "multiple" ? 2 : 1, jobs: [job] });
+    };
+    const result = scenario === "overlap"
+      ? await call("sync_latest_night", { wake_date: DAY }, "2026-07-28")
+      : await call("refresh_status", { request_id: id, terminal_inspection: true }, "2026-07-28");
+    if (scenario === "status" || scenario === "overlap") {
+      expect(await coordinator.dispatchOperation(id)).toMatchObject({
+        dispatch_state: "verified_terminal", last_observation: { conclusion: "startup_failure" },
+      });
+      expect((await coordinator.freshJob(id))?.state).toBe("failed");
+      if (scenario === "status") {
+        const expected = { terminal: true, data_ready: false, reason: "github_job_not_started",
+          dispatch_status: { duplicate_guard_held: false }, sync_status: { job_start_confirmed: false } };
+        expect(result).toMatchObject(expected);
+        const future = NOW + 3 * 86_400_000, date = "2026-10-17", otherScope = "night/" + date;
+        vi.mocked(Date.now).mockReturnValue(future);
+        expect((await coordinator.beginFresh(otherScope, "night",
+          JSON.stringify({ kind: "night", date, requestedAt: future }), future, false,
+          { ...descriptor, scope: otherScope, date })).acquired).toBe(true);
+        expect(await coordinator.freshJob(id)).toBeNull();
+        expect(await call("refresh_status", { request_id: id }, "2026-07-28")).toMatchObject(expected);
+      } else expect(result).toMatchObject({ reason: "dispatch_rejected" });
+    } else {
+      expect(await coordinator.dispatchOperation(id)).toMatchObject({ dispatch_state: "candidate", owner_released_at: null });
+      expect((await coordinator.freshJob(id))?.state).toBe("active");
+      expect(result).toMatchObject({ terminal: false, data_ready: false, dispatch_status: { duplicate_guard_held: true } });
+    }
+    expect(counts.github_get).toBe(scenario === "rerun" || scenario === "active" ? 1 : 2);
+    expect(counts.github_post).toBe(scenario === "overlap" ? 1 : 0);
+  });
+
 for (const protocol of ["2025-03-26", "2026-07-28"]) {
   for (const held of ["exhausted", "orphan"] as const) {
     it("keeps owned latest " + held + " behind its exact targeted claim through " + protocol, async () => {
