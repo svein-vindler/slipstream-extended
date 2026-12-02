@@ -9,8 +9,9 @@ from history_storage_fixture import BUCKET
 from test_history_baseline_integration import sdk_store
 from test_recent_night_production import DAY, Garmin, GeneralGarmin, NightServer, clock
 
-from pipeline import refresh
+from pipeline import actions_receipt, health_index_reconcile, refresh
 from pipeline.actions_receipt_schema import configured_schedules, validate_receipt
+from pipeline.health_sync import store_day
 
 
 def test_receipt_registry_exposes_current_oslo_routes_and_retains_legacy_reads():
@@ -62,6 +63,54 @@ def test_morning_pending_night_needs_no_summary_or_activity_history(monkeypatch,
     assert not (tmp_path / 'data').exists()
 
 
+def test_morning_pair_of_invalid_responses_reports_partial_without_source_proof(monkeypatch, tmp_path, capsys):
+    clock(monkeypatch)
+    for key, value in {'GITHUB_EVENT_NAME':'schedule', 'REFRESH_EVENT':'schedule',
+                       'ACTIONS_CRON_EXPRESSION':'0 8 * * 1-5', 'GITHUB_RUN_ID':'504',
+                       'GITHUB_RUN_ATTEMPT':'1', 'GITHUB_SHA':'a' * 40}.items():
+        monkeypatch.setenv(key, value)
+    server, source = NightServer(), Garmin()
+    store = sdk_store(server)
+    store_day(store, 'sleep', DAY, source.get_sleep_data(DAY))
+    store_day(store, 'hrv', DAY, source.get_hrv_data(DAY))
+    source.calls.clear()
+    source.responses['sleep', DAY] = {}
+    source.responses['hrv', DAY] = {}
+    monkeypatch.setattr(health_index_reconcile, 'datetime', refresh.datetime)
+    # Start with the weekly checkpoint and the normal recent monthly indexes.
+    health_index_reconcile.run(store=store)
+    health_index_reconcile.run(store=store)
+    previous = dict(server.objects)
+    server.puts.clear()
+    capsys.readouterr()
+
+    receipt_path = tmp_path / 'receipt.json'
+    diagnostics = tmp_path / 'diagnostics.json'
+    entry = refresh.main
+    with monkeypatch.context() as test:
+        test.setattr(refresh, 'main', lambda: entry(store_factory=lambda: sdk_store(server), login=lambda: source))
+        assert actions_receipt.main(['--workflow', 'refresh.yml', '--receipt', str(receipt_path), '--',
+            '--workflow', '--data-dir', str(tmp_path / 'data'), '--diagnostics-file', str(diagnostics)]) == 0
+
+    report = json.loads(diagnostics.read_bytes())
+    assert report['status'] == 'partial'
+    assert report['source_checks'] == [
+        {'scope':stream, 'checked':False, 'checked_at':None, 'outcome':'failed'} for stream in ('sleep', 'hrv')
+    ]
+    assert report['health_validation_rejections'] == [
+        {'stream':stream, 'date':DAY, 'category':'invalid_response'} for stream in ('sleep', 'hrv')
+    ]
+    latest_night = report['stages'][0]
+    assert latest_night['stage'] == 'latest_night' and latest_night['status'] == 'partial'
+    assert latest_night['baseline_refresh']['selected_remaining'] == 10
+    receipt = validate_receipt(json.loads(receipt_path.read_bytes()))
+    assert receipt['native_exit'] == 0 and receipt['data_outcome'] == 'partial'
+    assert source.calls == [['sleep', DAY], ['hrv', DAY]]
+    assert server.objects == previous and server.puts == []
+    assert report['diagnostics_persistence_skipped'] is True
+    assert 'health_validation_rejections' not in capsys.readouterr().out
+
+
 def test_actual_workflow_entry_morning_publishes_current_references_and_reuses_checks(monkeypatch, tmp_path):
     clock(monkeypatch)
     monkeypatch.setenv('GITHUB_EVENT_NAME', 'schedule')
@@ -86,7 +135,7 @@ def test_actual_workflow_entry_morning_publishes_current_references_and_reuses_c
     assert json.loads((tmp_path / 'diagnostics.json').read_bytes()) == again
 
 
-@pytest.mark.parametrize('failure', ['auth', 'schema', 'transport'])
+@pytest.mark.parametrize('failure', ['auth', 'schema', 'transport', 'wrong_date_pair', 'mixed_pair'])
 def test_morning_source_failures_remain_failed_commands(monkeypatch, tmp_path, failure):
     from garminconnect import GarminConnectAuthenticationError
 
@@ -102,7 +151,14 @@ def test_morning_source_failures_remain_failed_commands(monkeypatch, tmp_path, f
                 raise GarminConnectAuthenticationError('synthetic provider text')
             if failure == 'transport':
                 raise TimeoutError('synthetic provider text')
+            if failure == 'wrong_date_pair':
+                return {'dailySleepDTO':{'calendarDate':'2026-09-29', 'sleepTimeSeconds':0}}
             return {'unknown-schema': True}
+
+        def get_hrv_data(self, day):
+            if failure in {'wrong_date_pair', 'mixed_pair'}:
+                return {'hrvSummary':{'calendarDate':'2026-09-29'}, 'hrvReadings':[]}
+            return super().get_hrv_data(day)
 
     server, source = NightServer(), Broken()
     with pytest.raises(SystemExit) as error:

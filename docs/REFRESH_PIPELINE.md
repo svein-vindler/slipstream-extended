@@ -34,7 +34,11 @@ separate and reports current data coverage independently. For intentional
 stored-only calendar processing, use the existing bounded
 `night_baseline_refresh.refresh_pending(store, rolling_endpoints=[])` call
 with the configured health timezone. Garmin-not-ready remains pending/partial
-with good stored data preserved; authentication, schema and transport failures
+with good stored data preserved. When both current-date sleep and HRV responses
+fail validation as `invalid_response` and account for all errors in those two
+checks, the morning reports partial with failed source checks. The individual
+rejections remain private, and the job does not confirm new source data. Wrong
+dates, other schema failures, transport, authentication and storage failures
 still fail the command.
 
 `activity-refresh.yml` checks changed activities at 12:00 and 18:00 Europe/Oslo.
