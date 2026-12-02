@@ -14,7 +14,7 @@ from botocore.exceptions import ClientError
 
 from . import recent_health
 from .granular import sha256
-from .health_sync import publish_completed_nights
+from .health_sync import NIGHT_STREAMS, publish_completed_nights
 from .r2_store import missing_object
 
 
@@ -94,25 +94,34 @@ def run_command(
 ):
     if os.environ.get("GITHUB_EVENT_NAME") != "schedule":
         return operation(**kwargs)
+    result, _ = _run_scheduled_command(operation, store_factory=store_factory, login=login, now=now,
+                                       defer_references=defer_references,
+                                       allow_admission_drain=allow_admission_drain, **kwargs)
+    return result
+
+
+def _run_scheduled_command(operation, *, store_factory, login, now=None, defer_references=False,
+                           allow_admission_drain=True, **kwargs):
     store = store_factory()
     instant = now or datetime.now(timezone.utc)
     if instant.tzinfo is None or instant.utcoffset() is None:
         raise ValueError("Scheduled night checks need an aware clock")
     local_day = instant.astimezone(ZoneInfo(os.environ.get("HEALTH_TIMEZONE") or "UTC")).date()
+    wake_date = local_day.isoformat()
     garmin = None
     def source():
         nonlocal garmin
         garmin = garmin or login()
         return garmin
 
-    if not _stored_current_night(store, local_day.isoformat(), instant):
+    if not _stored_current_night(store, wake_date, instant):
         night = recent_health.run(days=1, store=store, garmin=source(), today=local_day,
                                   night_references=True, defer_fresh_references=True,
                                   allow_admission_drain=allow_admission_drain)
     else:
         from .latest_night import collect_heart_rate
 
-        hr = collect_heart_rate(store, garmin, [local_day.isoformat()],
+        hr = collect_heart_rate(store, garmin, [wake_date],
             timezone=os.environ.get("HEALTH_TIMEZONE"), reuse_checks=True, now=instant, login=source)
         night = {"heart_rate": hr, "baseline_refresh": (
             {"status": "not_run_source_failure"} if hr["status"] == "import_error"
@@ -124,23 +133,38 @@ def run_command(
 
     # Keep explicit clocks fixed; sample normal execution again after source and job work.
     validation_now = now if now is not None else datetime.now(timezone.utc)
-    night["baseline_refresh"] = refresh_current_night(store, local_day.isoformat(), now=validation_now)
+    night["baseline_refresh"] = refresh_current_night(store, wake_date, now=validation_now)
     if isinstance(result, dict):
         result["night_followup"] = night
         result["baseline_refresh"] = night["baseline_refresh"]
-    return result
+    return result, wake_date
+
+
+def _current_night_responses_rejected(night, wake_date):
+    """Identify exactly one rejected response from each current-night stream."""
+    streams = night["streams"]
+    counts = {"days_requested": 1, "days_checked": 1, "days_ready": 0,
+              "days_not_ready": 1, "source_errors": 1}
+    return (streams.keys() == set(NIGHT_STREAMS)
+            and all(all(row.get(name) == count for name, count in counts.items())
+                    for row in streams.values())
+            and night.get("health_validation_rejections") == [
+                {"stream": stream, "date": wake_date, "category": "invalid_response"}
+                for stream in NIGHT_STREAMS
+            ])
 
 
 def run_morning(*, store, login, now=None):
     """Reconcile the current night and its rolling references."""
     if os.environ.get("GITHUB_EVENT_NAME") != "schedule":
         raise ValueError("Morning follow-up requires a scheduled invocation")
-    result = run_command(lambda **kwargs: {}, store_factory=lambda: store, login=login, now=now,
-                         allow_admission_drain=False)
+    result, wake_date = _run_scheduled_command(lambda **kwargs: {}, store_factory=lambda: store, login=login, now=now,
+                                               allow_admission_drain=False)
     night = result["night_followup"]
     streams = night.get("streams", {})
     heart = night.get("heart_rate", {})
-    if (any(row.get("source_errors", 0) for row in streams.values())
+    if ((any(row.get("source_errors", 0) for row in streams.values())
+         and not _current_night_responses_rejected(night, wake_date))
             or heart.get("status") == "import_error"
             or any(row.get("status") in {"invalid_response", "import_error"}
                    for row in heart.get("source_results", []))):
