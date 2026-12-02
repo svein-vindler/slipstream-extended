@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import pytest
 from garminconnect import Garmin
 
+from pipeline.granular import HrvResponseError, normalize_hrv
+from pipeline.health_sync import HealthNotReady, normalize_day
 from pipeline.refresh import MeasuredGarmin
 from pipeline.refresh_summaries import provider_diagnostics
 from pipeline.sources.garmin import _login
@@ -59,6 +61,41 @@ def test_all_current_pipeline_reads_use_the_guarded_sdk(guarded, name, args):
     getattr(client, name)(*args)
     assert calls and all(method == "GET" and options["allow_redirects"] is False
                          for method, _, options in calls)
+
+
+@pytest.mark.parametrize("http_status,expected", [(204, "garmin_not_ready"), (200, "invalid_response")])
+@pytest.mark.parametrize("track_provider", [False, True])
+def test_only_daily_hrv_http_no_content_is_known_pending(monkeypatch, http_status, expected, track_provider):
+    sdk, calls = Garmin(retry_attempts=0), []
+    monkeypatch.setattr(sdk.client, "get_api_headers", lambda: {})
+
+    def send(method, url, **kwargs):
+        calls.append((method, url, kwargs))
+        return SimpleNamespace(status_code=http_status, content=b"", json=lambda: {})
+
+    monkeypatch.setattr(sdk.client._api_session, "request", send)
+    monkeypatch.setattr(sdk.client, "_refresh_session", lambda: pytest.fail("Unexpected auth refresh"))
+    client = ReadOnlyGarmin(sdk, track_provider=track_provider)
+    path = f"/hrv-service/hrv/{DAY}"
+    provider = MeasuredGarmin(lambda: client)
+    raw = provider.get().get_hrv_data(DAY)
+    with pytest.raises(HealthNotReady) as evidence:
+        normalize_day("hrv", DAY, raw)
+    assert evidence.value.status == expected
+    assert raw == ({"_slipstream_source": {"provider": "legacy", "adapter_version": 1,
+                                         "operation": "hrv_day"}} if track_provider else {})
+    # Archive normalization must not publish a permanent unavailable day on 204.
+    with pytest.raises(HrvResponseError, match="invalid_response"):
+        normalize_hrv(DAY, raw)
+    if http_status == 204:
+        with pytest.raises(HealthNotReady, match="wrong_date"):
+            normalize_day("hrv", "2026-09-29", raw)
+    assert len(calls) == provider.calls == 1
+    assert calls[0][:2] == ("GET", f"https://connectapi.garmin.com{path}")
+    assert calls[0][2]["allow_redirects"] is False
+    assert client.get_hrv_data_range(DAY, DAY) == {}
+    assert client.connectapi(path) == {}
+    assert len(calls) == provider.calls == 3
 
 
 @pytest.mark.parametrize("fmt", [Garmin.ActivityDownloadFormat.ORIGINAL,

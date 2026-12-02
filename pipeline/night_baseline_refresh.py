@@ -880,7 +880,10 @@ def source_capacity(store, requested, *, checkpoint_puts=6, drain_references=Tru
     )
 
 
-def publish_source(store, key, data, content_type, *, encoding=None):
+_UNSPECIFIED_PREIMAGE = object()
+
+
+def publish_source(store, key, data, content_type, *, encoding=None, expected_preimage=_UNSPECIFIED_PREIMAGE):
     """Public importer hook: dirty intent BEFORE conditional canonical write/ACK/readback.
 
     Reuse this for NEW bounded archive publishers. It never reads a provider or
@@ -912,6 +915,9 @@ def publish_source(store, key, data, content_type, *, encoding=None):
         if callable(matches) and matches(key, data, content_type, encoding=encoding):
             return False
         before = _snapshot(io, key, 524288)
+        if expected_preimage is not _UNSPECIFIED_PREIMAGE:
+            require((before.data if before is not None else None) == expected_preimage,
+                    "Canonical source changed before publication")
         if (
             before is not None
             and before.data == data

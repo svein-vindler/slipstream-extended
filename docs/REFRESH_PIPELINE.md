@@ -34,7 +34,17 @@ separate and reports current data coverage independently. For intentional
 stored-only calendar processing, use the existing bounded
 `night_baseline_refresh.refresh_pending(store, rolling_endpoints=[])` call
 with the configured health timezone. Garmin-not-ready remains pending/partial
-with good stored data preserved. When both current-date sleep and HRV responses
+with good stored data preserved. A correctly dated empty sleep envelope and
+HTTP 204 on the guarded daily HRV read mean the source is still pending.
+For current-night pulse collection, a correctly dated response with explicitly
+null readings and resting pulse leaves the daily source check pending. Verified
+sleep responses can supply recorded `sleepHeartRate` samples in the accepted
+wake-date sleep window. They fill missing timestamps without changing existing
+valid pulse or other signals, retain sleep-source provenance and remain partial.
+When later daily data overlaps a sleep-source sample, the nightly read uses
+the daily observation at that instant. Daily source checkpoints and reference
+eligibility retain their existing rules.
+When both current-date sleep and HRV responses
 fail validation as `invalid_response` and account for all errors in those two
 checks, the morning reports partial with failed source checks. The individual
 rejections remain private, and the job does not confirm new source data. Wrong

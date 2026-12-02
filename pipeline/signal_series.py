@@ -29,6 +29,12 @@ def signal_key(day: str) -> str:
     return f"health/signals/v1/{day[:4]}/{day[5:7]}/{day}.json"
 
 
+def _pending_daily_heart_rate(day, raw):
+    return (isinstance(raw, dict) and raw.get("calendarDate") == day
+            and all(raw.get(key) in (None, day) for key in ("date", "summaryDate"))
+            and all(key in raw and raw[key] is None for key in ("heartRateValues", "restingHeartRate")))
+
+
 def _channel(day: str, name: str, raw: Any) -> dict[str, Any]:
     field, unit, method = CHANNELS[name]
     result = {"status": "invalid_response", "unit": unit, "readings": [],
@@ -103,6 +109,17 @@ def _point_instant(point: dict[str, Any]) -> float | None:
     if unit == "epoch_seconds":
         return value * 1000
     return value if unit == "epoch_milliseconds" else None
+
+
+def available_heart_instants(channel):
+    if not isinstance(channel, dict) or channel.get("status") != "available" or channel.get("unit") != "bpm":
+        return set()
+    readings = channel.get("readings")
+    if not isinstance(readings, list) or len(readings) > MAX_POINTS:
+        return set()
+    return {stamp for point in readings if isinstance(point, dict)
+            if type(value := point.get("value")) in (int, float) and math.isfinite(value) and value > 0
+            if (stamp := _point_instant(point)) is not None}
 
 
 def _unambiguous_points(readings: list[Any], *, derived: bool) -> tuple[list[dict[str, Any]], int, int, int]:
@@ -211,10 +228,22 @@ class DailySignalCollector:
     def __init__(self, store):
         self.store = store
         self.days: dict[str, dict[str, Any]] = {}
+        self.pending_heart_rate = set()
+        self.sleep_pulse_days = set()
 
     def collect(self, day: str, name: str, raw: Any) -> None:
         signal_key(day)
         self.days.setdefault(day, {})[name] = _channel(day, name, raw)
+        if name == "heart_rate":
+            if _pending_daily_heart_rate(day, raw):
+                self.pending_heart_rate.add(day)
+            else:
+                self.pending_heart_rate.discard(day)
+
+    def collect_sleep_pulse(self, day, channel):
+        signal_key(day)
+        self.days.setdefault(day, {})["heart_rate"] = channel
+        self.sleep_pulse_days.add(day)
 
     def _previous(self, day: str) -> tuple[dict[str, Any], bytes | None]:
         try:
@@ -259,6 +288,14 @@ class DailySignalCollector:
         records = []
         source_results = []
         for day, incoming in sorted(self.days.items()):
+            sleep_pulse = day in self.sleep_pulse_days
+            if sleep_pulse and source_checks:
+                raise ValueError("Wake-window pulse cannot attest a daily source check")
+            if source_checks and day in self.pending_heart_rate:
+                source_results.append({"date": day, "status": "garmin_not_ready"})
+                incoming = {name: value for name, value in incoming.items() if name != "heart_rate"}
+                if not incoming:
+                    continue
             counts["get_attempts"] += 1
             channels, previous_bytes = self._previous(day)
             counts["read_bytes"] += len(previous_bytes or b"")
@@ -269,6 +306,13 @@ class DailySignalCollector:
                 incoming = {name: value for name, value in incoming.items() if name != "heart_rate"}
                 if not incoming:
                     continue
+            if sleep_pulse:
+                value = incoming["heart_rate"]
+                old_instants = available_heart_instants(channels.get("heart_rate"))
+                additions = [point for point in value["readings"] if _point_instant(point) not in old_instants]
+                if not additions:
+                    continue
+                incoming = {**incoming, "heart_rate": {**value, "readings": additions}}
             for name, value in incoming.items():
                 previous = channels.get(name, {})
                 if previous.get("status") == "available" and value["status"] != "available":
@@ -285,7 +329,8 @@ class DailySignalCollector:
             else:
                 counts["put_attempts"] += 1
                 from .night_baseline_refresh import publish_source
-                publish_source(self.store, signal_key(day), data, "application/json", encoding="gzip")
+                options = {"expected_preimage": previous_bytes} if sleep_pulse else {}
+                publish_source(self.store, signal_key(day), data, "application/json", encoding="gzip", **options)
                 changed = True
                 counts["write_bytes"] += len(data)
             counts["objects_written" if changed else "objects_unchanged"] += 1
@@ -309,6 +354,8 @@ class DailySignalCollector:
             finalize_signal_days(self.store, records)
             counts["source_records"] = records
             counts["source_results"] = source_results
+            if self.pending_heart_rate:
+                counts["pending_heart_rate_dates"] = sorted(self.pending_heart_rate)
         if refresh_references:
             from .night_baseline_refresh import refresh_pending
             counts["baseline_refresh"] = refresh_pending(self.store)

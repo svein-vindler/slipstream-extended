@@ -39,6 +39,7 @@ def run(
     results = {}
     all_records = {}
     validation_rejections = []
+    sleep_sources = {}
     for stream in selected:
         if stream == "sleep" and not supported["sleep_stages"]:
             results[stream] = {"status": "unsupported", "days_checked": 0, "days_ready": 0,
@@ -69,6 +70,8 @@ def run(
                 continue
             try:
                 records.append(store_day(store, stream, day, raw))
+                if stream == "sleep" and night_references:
+                    sleep_sources[day] = raw
             except RecordedSourceHold:
                 not_ready += 1
             except HealthNotReady as exc:
@@ -107,12 +110,14 @@ def run(
         if night_references:
             import os
 
-            from .latest_night import collect_heart_rate, refresh_references
+            from .latest_night import collect_heart_rate, refresh_references, use_sleep_pulse
 
             wake_dates = sorted({row["date"] for records in all_records.values() for row in records})
-            report["heart_rate"] = heart_rate if heart_rate is not None else collect_heart_rate(
-                store, garmin, wake_dates, timezone=os.environ.get("HEALTH_TIMEZONE"),
-                reuse_checks=True)
+            timezone = os.environ.get("HEALTH_TIMEZONE")
+            report["heart_rate"] = (
+                use_sleep_pulse(store, garmin, wake_dates, heart_rate, timezone=timezone, sleep_sources=sleep_sources)
+                if heart_rate is not None else collect_heart_rate(
+                    store, garmin, wake_dates, timezone=timezone, reuse_checks=True, sleep_sources=sleep_sources))
             hr_results = report["heart_rate"].get("source_results", [])
             if any(row["status"] != "stored" for row in hr_results):
                 report["status"] = "partial"

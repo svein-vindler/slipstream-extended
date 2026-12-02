@@ -12,7 +12,7 @@ from botocore.exceptions import ClientError
 
 from .activity_backfill import is_job_stopping_error
 from .freshness import publish, receipt, recent_day
-from .health_sync import HealthNotReady, finalize_days, store_day
+from .health_sync import HealthNotReady, finalize_days, normalize_day, store_day
 from .output_privacy import SafeArgumentParser, safe_cli
 from .r2_store import R2BudgetError, R2Store, missing_object
 from .sources.garmin import _login
@@ -51,8 +51,104 @@ def _checked_heart_rate(store, day, wake_date, instant, calendar):
     return proof if sha256(snapshot.data) == proof["source_sha256"] else None
 
 
+def _sleep_pulse_channel(day, raw, accepted_sleep, occupied):
+    from .granular import json_bytes, sha256
+    from .native_night import instant
+    from .signal_series import MAX_POINTS
+
+    if not isinstance(raw, dict):
+        return None
+    dto = raw.get("dailySleepDTO")
+    if not isinstance(dto, dict) or dto.get("calendarDate") != day:
+        return None
+    try:
+        supplied = normalize_day("sleep", day, raw)
+    except HealthNotReady:
+        return None
+    clocks = ("sleep_start_gmt", "sleep_end_gmt")
+    first, last = (instant(accepted_sleep.get(key)) for key in clocks)
+    if not first or not last or (first, last) != tuple(instant(supplied.get(key)) for key in clocks):
+        return None
+    rows = raw.get("sleepHeartRate")
+    if not isinstance(rows, list) or not 0 < len(rows) <= MAX_POINTS:
+        return None
+    samples = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.keys() != {"startGMT", "value"}:
+            return None
+        stamp, bpm = row["startGMT"], row["value"]
+        if type(stamp) is not int or (bpm is not None and (type(bpm) is not int or bpm < 0)):
+            return None
+        clock = instant(stamp, "epoch_milliseconds")
+        if clock is None:
+            return None
+        if not first <= clock < last or bpm in (None, 0):
+            continue
+        if stamp in samples and samples[stamp] != bpm:
+            return None
+        samples[stamp] = bpm
+    readings = [
+        {"timestamp": stamp, "value": bpm, "time_basis": "utc",
+         "timestamp_unit": "epoch_milliseconds", "timestamp_field": "sleepHeartRate[].startGMT"}
+        for stamp, bpm in sorted(samples.items()) if stamp not in occupied
+    ]
+    if not readings:
+        return None
+    return {"status": "available", "unit": "bpm", "readings": readings,
+            "quality_flags": ["partial_source", "source_completeness_unknown"],
+            "source_method": "get_sleep_data", "source_field": "sleepHeartRate", "sleep_wake_date": day,
+            "source_sha256": sha256(json_bytes({"wake_date": day, "start": first.isoformat(),
+                                               "end": last.isoformat(), "samples": sorted(samples.items())}))}
+
+
+def use_sleep_pulse(store, garmin, wake_dates, daily, *, timezone=None, sleep_sources=None):
+    """Add missing recorded wake-window pulse only after a verified daily placeholder."""
+    pending = set(daily.get("pending_heart_rate_dates", []))
+    if not pending:
+        return daily
+    from .native_night import NativeNightReader
+    from .signal_series import DailySignalCollector, available_heart_instants, signal_key
+
+    failed = {row["date"] for row in daily["source_results"]
+              if row["status"] in {"invalid_response", "import_error"}}
+    reader = NativeNightReader(store, timezone=timezone)
+    collector = DailySignalCollector(store)
+    staged = set()
+    wakes = []
+    for wake in wake_dates:
+        dates = reader.heart_rate_source_dates(wake)
+        if not pending.intersection(dates) or failed.intersection(dates):
+            continue
+        if sleep_sources is None and len(wake_dates) == 1:
+            raw = garmin.get_sleep_data(wake)
+        else:
+            raw = (sleep_sources or {}).get(wake)
+        if raw is None:
+            continue
+        final = reader.source("sleep", wake)
+        if final is None:
+            continue
+        occupied = set(staged)
+        for day in dates:
+            before = reader.source("signals", day)
+            if before:
+                occupied.update(available_heart_instants(before[0].get("channels", {}).get("heart_rate")))
+        # A new .json would shadow an existing legacy .json.gz in both readers.
+        if reader.proof.get(signal_key(wake) + ".gz", {}).get("status") == "present":
+            continue
+        channel = _sleep_pulse_channel(wake, raw, final[0], occupied)
+        if channel:
+            collector.collect_sleep_pulse(wake, channel)
+            staged.update(point["timestamp"] for point in channel["readings"])
+            wakes.append(wake)
+    if wakes:
+        collector.publish(refresh_references=False)
+        daily["sleep_pulse_wake_dates"] = wakes
+    return daily
+
+
 def collect_heart_rate(store, garmin, wake_dates, *, timezone=None, reuse_checks=False,
-                       now=None, login=None) -> dict:
+                       now=None, login=None, sleep_sources=None) -> dict:
     """Use the native reader's exact source calendars, including travel clocks."""
     from .native_night import NativeNightReader
     from .signal_series import DailySignalCollector
@@ -63,7 +159,7 @@ def collect_heart_rate(store, garmin, wake_dates, *, timezone=None, reuse_checks
     if len(days) > 7:
         raise ValueError("Recent night HR source calendar exceeds the bounded overlap")
     collector = DailySignalCollector(store)
-    failures = []
+    uncollected = []
     reused = []
     instant = now or datetime.now(UTC)
     calendar = ZoneInfo(timezone or "UTC")
@@ -79,19 +175,19 @@ def collect_heart_rate(store, garmin, wake_dates, *, timezone=None, reuse_checks
         except Exception as exc:
             if is_job_stopping_error(exc):
                 raise RuntimeError("Garmin service or authentication error") from exc
-            failures.append({"date": day, "status": "import_error"})
+            uncollected.append({"date": day, "status": "import_error"})
             continue
         collector.collect(day, "heart_rate", raw)
     result = collector.publish(source_checks=True, refresh_references=False)
     result["source_records"].extend(reused)
     result["source_results"].extend({"date": row["date"], "status": "stored"} for row in reused)
-    result["source_results"].extend(failures)
+    result["source_results"].extend(uncollected)
     result["status"] = ("stored" if days and all(
         row["status"] == "stored" for row in result["source_results"])
         else "import_error" if any(row["status"] in {"invalid_response", "import_error"}
                                   for row in result["source_results"])
         else "garmin_not_ready")
-    return result
+    return use_sleep_pulse(store, garmin, wake_dates, result, timezone=timezone, sleep_sources=sleep_sources)
 
 
 def refresh_references(store, wake_dates, *, rolling_windows=None, fresh_endpoint=None):
@@ -135,6 +231,7 @@ def run(*, run_id: str, wake_date: str, request_id: str | None = None,
     report = {"schema_version": 1, "kind": "latest-night", "wake_date": wake_date,
               "status": "pending", "sleep_status": "not_checked", "hrv_status": "not_checked"}
     source_checked = True
+    sleep_sources = {}
     from .sources.provider_capabilities import capabilities_for
     supported = capabilities_for(garmin)
     for stream in ("sleep", "hrv"):
@@ -153,6 +250,8 @@ def run(*, run_id: str, wake_date: str, request_id: str | None = None,
                 if exc.status != "garmin_not_ready":
                     source_checked = False
                 continue
+            if stream == "sleep":
+                sleep_sources[wake_date] = raw
             finalize_days(store, stream, [record])
             report[f"{stream}_status"] = "stored"
             report[f"{stream}_reused"] = not record["written"]
@@ -167,7 +266,7 @@ def run(*, run_id: str, wake_date: str, request_id: str | None = None,
     report["status"] = "stored" if all(report[f"{s}_status"] == "stored"
                                           for s in ("sleep", "hrv")) else "pending"
     report["heart_rate"] = (collect_heart_rate(
-        store, garmin, [wake_date], timezone=os.environ.get("HEALTH_TIMEZONE"))
+        store, garmin, [wake_date], timezone=os.environ.get("HEALTH_TIMEZONE"), sleep_sources=sleep_sources)
         if report["sleep_status"] == "stored" else {
             "status": "garmin_not_ready" if report["sleep_status"] == "garmin_not_ready" else "not_checked",
             "source_results": [], "source_records": []})

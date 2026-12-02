@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 from typing import Any
 
+from .garmin_sdk import GuardedEmptyDailyHrv
 from .granular import HrvResponseError, gzip_json, json_bytes, normalize_hrv, sha256
 from .health_detail import normalize_body_composition, normalize_sleep_detail
 from .health_history_index import _number, _timestamp_seconds, sync_dates
@@ -105,9 +106,25 @@ def _body_day(day: str, raw: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _empty_sleep_envelope(day: str, raw: dict[str, Any]) -> bool:
+    dto = raw.get("dailySleepDTO")
+    explicit_null = ("sleepTimeSeconds", "sleepStartTimestampGMT", "sleepEndTimestampGMT",
+                     "sleepWindowConfirmed")
+    window_aliases = ("sleepSeconds", "totalSleepSeconds", "autoSleepStartTimestampGMT",
+                      "autoSleepEndTimestampGMT", "sleepStartTimestampLocal", "sleepEndTimestampLocal",
+                      "autoSleepStartTimestampLocal", "autoSleepEndTimestampLocal")
+    return (isinstance(dto, dict) and dto.get("calendarDate") == day
+            and all(key in dto and dto[key] is None for key in explicit_null)
+            and all(dto.get(key) is None for key in window_aliases)
+            and raw.get("sleepLevels") == raw.get("sleepMovement") == []
+            and raw.get("sleepLevelData") in (None, []))
+
+
 def normalize_day(stream: str, day: str, raw: Any) -> dict[str, Any]:
     if stream not in ROOTS or date.fromisoformat(day).isoformat() != day:
         raise ValueError("Invalid health stream or calendar date")
+    if stream == "hrv" and type(raw) is GuardedEmptyDailyHrv:
+        raise HealthNotReady("garmin_not_ready" if raw.day == day else "wrong_date")
     if not isinstance(raw, dict):
         raise HealthNotReady("invalid_response")
     if stream == "body_composition":
@@ -119,6 +136,8 @@ def normalize_day(stream: str, day: str, raw: Any) -> dict[str, Any]:
         raise HealthNotReady("wrong_date")
     if isinstance(dto, dict) and dto.get("calendarDate") is not None and dto["calendarDate"] != day:
         raise HealthNotReady("wrong_date")
+    if stream == "sleep" and _empty_sleep_envelope(day, raw):
+        raise HealthNotReady()
     try:
         payload = normalize_sleep_detail(day, raw) if stream == "sleep" else normalize_hrv(day, raw)
     except HrvResponseError as exc:

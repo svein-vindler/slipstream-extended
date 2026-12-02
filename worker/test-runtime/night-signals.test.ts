@@ -150,7 +150,31 @@ it.each(["2026-07-28", "2025-03-26"])("%s reads both source days, clips the excl
   expect((channels.hrv as {points:unknown[]}).points).toMatchObject([
     {timestamp_utc:"2026-10-25T00:00:00Z",source_timestamp:1792886400,timestamp_unit:"epoch_seconds"},
     {timestamp_utc:"2026-10-25T00:00:00.001Z",source_timestamp:1792886400001,timestamp_unit:"epoch_milliseconds"}]);
-});it.each(["2026-07-28", "2025-03-26"])("%s keeps source read errors, wrong-date objects, explicit empty and absence distinct", async protocol => {
+});
+it("retains later daily pulse over earlier cross-midnight sleep fallback without rescuing same-source conflicts", async () => {
+  const protocol = "2026-07-28", previous = "2026-10-24";
+  const overlap = "2026-10-24T23:58:00Z", retained = "2026-10-25T00:00:00Z";
+  const fallbackConflict = "2026-10-25T00:02:00Z", dailyConflict = "2026-10-24T23:59:00Z";
+  const fallback = (time: string, value: number) => ({...reading(time, value), timestamp: Date.parse(time),
+    timestamp_unit: "epoch_milliseconds", timestamp_field: "sleepHeartRate[].startGMT"});
+  await env.SLIPSTREAM_DATA.delete(signalKey(previous));
+  await put(signalKey(DAY), {schema_version:1, source:"garmin", date:DAY, channels:{
+    heart_rate:{status:"available", unit:"bpm", source_method:"get_sleep_data", source_field:"sleepHeartRate",
+      sleep_wake_date:DAY, quality_flags:["partial_source","source_completeness_unknown"],
+      readings:[fallback(overlap,50),fallback(retained,52),fallback(fallbackConflict,53),fallback(fallbackConflict,54)]}}});
+  const prior = success(await call(protocol, "night_signals", {date: DAY}));
+  expect(prior).toMatchObject({channels:{heart_rate:{valid_points:2,quality:{conflicting_timestamps:1},
+    points:[{timestamp_utc:overlap,value:50},{timestamp_utc:retained,value:52}]}}});
+
+  await put(signalKey(previous), {schema_version:1, source:"garmin", date:previous, channels:{
+    heart_rate:{status:"available", unit:"bpm", readings:[reading(overlap,80),
+      reading(dailyConflict,44),reading(dailyConflict,45)]}}});
+  const next = success(await call(protocol, "night_signals", {date: DAY}));
+  expect(next).toMatchObject({channels:{heart_rate:{valid_points:2,quality:{conflicting_timestamps:2},points:[
+    {timestamp_utc:overlap,value:80,timestamp_field:"heartRateValues.timestamp"},
+    {timestamp_utc:retained,value:52,timestamp_field:"sleepHeartRate[].startGMT"}]}}});
+});
+it.each(["2026-07-28", "2025-03-26"])("%s keeps source read errors, wrong-date objects, explicit empty and absence distinct", async protocol => {
   failedGet=signalKey(DAY);
   const failed=success(await call(protocol,"night_signals",{date:DAY}));
   expect(failed).toMatchObject({status:"partial",channels:{heart_rate:{valid_points:2,quality_flags:expect.arrayContaining(["source_read_error"])},hrv:{status:"available"}}});
