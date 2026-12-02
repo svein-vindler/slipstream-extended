@@ -366,6 +366,9 @@ def finish(channel, start, end, hr):
         groups.setdefault(point["timestamp_utc"], []).append(point)
     points = []
     for group in groups.values():
+        if hr and len(group) > 1:
+            # A later daily observation takes precedence over sleep-only pulse.
+            group = [point for point in group if point["timestamp_field"] != "sleepHeartRate[].startGMT"] or group
         if len({p["value"] for p in group}) > 1:
             channel["quality"]["conflicting_timestamps"] += 1
             continue

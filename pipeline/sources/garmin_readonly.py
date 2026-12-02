@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import inspect
 import re
+from contextvars import ContextVar
 from datetime import date
 from functools import wraps
 from importlib.metadata import version
@@ -17,7 +18,7 @@ import requests
 from garminconnect.client import Client, GarminConnectAuthenticationError
 from requests.adapters import HTTPAdapter
 
-from ..garmin_sdk import CURRENT_SDK_VERSION
+from ..garmin_sdk import CURRENT_SDK_VERSION, GuardedEmptyDailyHrv
 from .activity_page import page_params
 from .garmin_policy import GarminReadOnlyViolation
 from .training_readiness import ReadinessRead, bounded_read
@@ -138,6 +139,7 @@ def _install_transport_policy(sdk):
         _deny()
     readiness_capability = object()
     stress_capability = object()
+    daily_hrv_observations = ContextVar("daily_hrv_observations", default=None)
 
     def readiness_path(path):
         match = re.fullmatch(_READINESS_ROUTE, path)
@@ -178,7 +180,11 @@ def _install_transport_policy(sdk):
             _deny()
         _validate_options(path, kwargs)
         kwargs["allow_redirects"] = False
-        return original(method, path, **kwargs)
+        response = original(method, path, **kwargs)
+        observations = daily_hrv_observations.get()
+        if observations is not None:
+            observations.append((path, getattr(response, "status_code", None)))
+        return response
 
     @wraps(send)
     def send_read(method, url, **kwargs):
@@ -248,6 +254,20 @@ def _install_transport_policy(sdk):
     sdk.connectapi = checked_api
     sdk.download = checked_download
 
+    def read_daily_hrv(day):
+        # The pinned SDK decodes both HTTP 204 and a JSON empty object as {}.
+        # Keep status evidence inside the exact daily method's ordinary call.
+        observations = []
+        token = daily_hrv_observations.set(observations)
+        try:
+            value = sdk.get_hrv_data(day)
+        finally:
+            daily_hrv_observations.reset(token)
+        if (observations == [(f"/hrv-service/hrv/{day}", 204)] and value == {}
+                and version("garminconnect") == CURRENT_SDK_VERSION):
+            return GuardedEmptyDailyHrv(day)
+        return value
+
     def read_readiness(cdate):
         _valid_day(cdate)  # Upper guard, before headers or transport.
         path = f"/metrics-service/metrics/trainingreadiness/{cdate}"
@@ -290,15 +310,15 @@ def _install_transport_policy(sdk):
             _deny()
         return result
 
-    return read_readiness, read_stress
+    return read_readiness, read_stress, read_daily_hrv
 
 
 class ReadOnlyGarmin:
     """Expose only explicitly reviewed reads, with no runtime opt-out flag."""
-    __slots__ = ("__readiness", "__sdk", "__stress", "__track_provider")
+    __slots__ = ("__daily_hrv", "__readiness", "__sdk", "__stress", "__track_provider")
 
     def __init__(self, sdk, *, track_provider=False):
-        self.__readiness, self.__stress = _install_transport_policy(sdk)
+        self.__readiness, self.__stress, self.__daily_hrv = _install_transport_policy(sdk)
         self.__sdk = sdk
         self.__track_provider = bool(track_provider)
 
@@ -316,10 +336,13 @@ class ReadOnlyGarmin:
 
     def get_hrv_data(self, cdate):
         _valid_day(cdate)
-        value = self.__sdk.get_hrv_data(cdate)
+        value = self.__daily_hrv(cdate)
         if self.__track_provider and isinstance(value, dict):
-            return {**value, "_slipstream_source": {"provider": "legacy", "adapter_version": 1,
-                                                   "operation": "hrv_day"}}
+            source = {"provider": "legacy", "adapter_version": 1, "operation": "hrv_day"}
+            if type(value) is GuardedEmptyDailyHrv:
+                value["_slipstream_source"] = source
+                return value
+            return {**value, "_slipstream_source": source}
         return value
 
     def get_training_readiness_bounded(self, cdate):

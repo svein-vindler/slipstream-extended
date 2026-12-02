@@ -14,6 +14,15 @@ from scripts.benchmark_health_reuse import HealthClient, SyntheticGarmin
 DAY = "2026-09-30"
 
 
+def _empty_sleep_response(day):
+    return {
+        "dailySleepDTO": {"calendarDate": day, "sleepTimeSeconds": None,
+                          "sleepStartTimestampGMT": None, "sleepEndTimestampGMT": None,
+                          "sleepWindowConfirmed": None},
+        "sleepLevels": [], "sleepMovement": [],
+    }
+
+
 @pytest.fixture
 def entry(monkeypatch, tmp_path, record_property):
     class Clock(date):
@@ -156,6 +165,9 @@ def test_unknown_sleep_shape_is_not_a_verified_empty_response(entry):
         ("sleep", "invalid_date"),
         ("sleep", "compound_qualifier_object"),
         ("sleep", "compound_qualifier_list"),
+        ("sleep", "null_missing_movement"),
+        ("sleep", "null_conflicting_window"),
+        ("sleep", "null_conflicting_stages"),
         ("hrv", "unknown"),
         ("hrv", "partial"),
         ("hrv", "wrong_date"),
@@ -192,6 +204,14 @@ def test_unverified_source_shapes_preserve_good_data_and_check_times(entry, stre
         raw = source._fetch(stream, DAY)
         qualifier = {"private": "D4_SYNTHETIC_MARKER"} if case.endswith("object") else []
         raw["dailySleepDTO"]["sleepScores"] = {"future_score": {"value": 0, "qualifierKey": qualifier}}
+    elif case.startswith("null_"):
+        raw = _empty_sleep_response(DAY)
+        if case == "null_missing_movement":
+            del raw["sleepMovement"]
+        elif case == "null_conflicting_window":
+            raw["dailySleepDTO"]["autoSleepStartTimestampGMT"] = "2026-09-29T23:00:00Z"
+        else:
+            raw["sleepLevelData"] = [{"startGMT": "2026-09-29T23:00:00Z"}]
     else:
         raw = source._fetch(stream, DAY)
         raw["dailySleepDTO" if stream == "sleep" else "hrvSummary"]["calendarDate"] = "2026-09-29"
@@ -211,7 +231,8 @@ def test_unverified_source_shapes_preserve_good_data_and_check_times(entry, stre
 
 
 @pytest.mark.parametrize(
-    "stream,case", [("sleep", "empty"), ("sleep", "unconfirmed"), ("hrv", "empty")]
+    "stream,case", [("sleep", "empty"), ("sleep", "unconfirmed"),
+                    ("sleep", "null_envelope"), ("hrv", "empty")]
 )
 def test_validated_pending_response_is_a_successful_check_without_replacing_good_history(
     entry, stream, case
@@ -228,6 +249,8 @@ def test_validated_pending_response_is_a_successful_check_without_replacing_good
     if case == "unconfirmed":
         raw = source._fetch(stream, DAY)
         raw["dailySleepDTO"]["sleepWindowConfirmed"] = False
+    elif case == "null_envelope":
+        raw = _empty_sleep_response(DAY)
     elif stream == "sleep":
         raw = {"dailySleepDTO": {"calendarDate": DAY, "sleepTimeSeconds": 0}}
     else:

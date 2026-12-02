@@ -520,12 +520,16 @@ function finish(channel: Channel, start: number, end: number, hr: boolean, state
   }
   channel.points = [];
   for (const group of byInstant.values()) {
-    if (new Set(group.map(point => point.value)).size > 1) {
+    // Preserve daily pulse precedence when a later source overlaps sleep-only pulse.
+    const daily = hr && group.length > 1
+      ? group.filter(point => point.timestamp_field !== "sleepHeartRate[].startGMT") : group;
+    const preferred = daily.length ? daily : group;
+    if (new Set(preferred.map(point => point.value)).size > 1) {
       channel.quality.conflicting_timestamps++;
       continue;
     }
-    channel.quality.duplicates += group.length - 1;
-    channel.points.push(group[0]);
+    channel.quality.duplicates += preferred.length - 1;
+    channel.points.push(preferred[0]);
   }
   channel.points.sort((a, b) => Date.parse(a.timestamp_utc) - Date.parse(b.timestamp_utc));
   channel.valid_points = channel.points.length;

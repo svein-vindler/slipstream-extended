@@ -16,8 +16,9 @@ from test_history_baseline_integration import sdk_store
 from test_rolling_reference_sources import RevisionServer
 
 from pipeline import health_detail_backfill, latest_night, night_followup, refresh
+from pipeline.health_sync import store_day
 from pipeline.night_products import normalize_args, storage_key
-from pipeline.signal_series import signal_key
+from pipeline.signal_series import DailySignalCollector, signal_key
 from scripts.benchmark_summary_windows import SummaryGarmin
 from scripts.build_health_contract import FIXTURE, FixtureGarmin
 
@@ -151,6 +152,164 @@ def test_malformed_recent_hr_never_becomes_not_ready_or_canonical_data(monkeypat
     assert result["source_checked"] is False
     assert signal_key(DAY) not in server.objects
     assert not any(key.startswith("refresh/checks/v1/health/signals/") for key in server.objects)
+
+
+@pytest.mark.parametrize("extra,remove,expected", [
+    ({}, (), "garmin_not_ready"),
+    ({"summaryDate": "2026-09-27"}, (), "invalid_response"),
+    ({}, ("restingHeartRate",), "invalid_response"),
+])
+def test_night_daily_pulse_placeholder_never_publishes_curve_or_receipt(monkeypatch, extra, remove, expected):
+    clock(monkeypatch)
+    server, garmin = NightServer(), Garmin()
+    store = sdk_store(server)
+    sleep = garmin.get_sleep_data(DAY)
+    store_day(store, "sleep", DAY, sleep)
+    garmin.calls.clear()
+    prior = "2026-09-29"
+    for day in (prior, DAY):
+        raw = {"calendarDate": day, "heartRateValues": None, "restingHeartRate": None, **extra}
+        for key in remove:
+            del raw[key]
+        garmin.hr[day] = raw
+    before = dict(server.objects)
+    server.puts.clear()
+
+    result = latest_night.collect_heart_rate(
+        store, garmin, [DAY], timezone="Europe/Oslo", sleep_sources={DAY: sleep})
+
+    assert garmin.calls == [["heart_rate", prior], ["heart_rate", DAY]]
+    assert result["source_results"] == [{"date": day, "status": expected} for day in (prior, DAY)]
+    assert result["status"] == ("garmin_not_ready" if expected == "garmin_not_ready" else "import_error")
+    assert result["source_records"] == []
+    assert server.puts == [] and server.objects == before
+
+
+@pytest.mark.parametrize("source", [
+    "supplied", "exact_read", "malformed_daily", "wrong_sleep", "precollected", "changed_preimage",
+    "legacy_envelope", "conflicting_sleep_samples",
+])
+def test_wake_pulse_fills_only_missing_points_with_truthful_provenance(monkeypatch, source):
+    from pipeline.native_night import NativeNightReader
+
+    clock(monkeypatch)
+    server, garmin = NightServer(), Garmin()
+    store = sdk_store(server)
+    sleep = garmin.get_sleep_data(DAY)
+    store_day(store, "sleep", DAY, sleep)
+    previous_day = "2026-09-29"
+    early = int(datetime.fromisoformat(previous_day + "T23:59:00+00:00").timestamp() * 1000)
+    late = int(datetime.fromisoformat(DAY + "T01:00:00+00:00").timestamp() * 1000)
+    outside = int(datetime.fromisoformat(DAY + "T18:00:00+00:00").timestamp() * 1000)
+    sleep["sleepHeartRate"] = [
+        {"startGMT": early, "value": 61}, {"startGMT": late, "value": 62},
+        {"startGMT": late + 60_000, "value": 0}, {"startGMT": late + 120_000, "value": None},
+        {"startGMT": outside, "value": 63},
+    ]
+    if source == "conflicting_sleep_samples":
+        sleep["sleepHeartRate"].append({"startGMT": late, "value": 64})
+    if source == "wrong_sleep":
+        sleep["dailySleepDTO"]["calendarDate"] = previous_day
+    garmin.responses["sleep", DAY] = sleep
+    ga = DailySignalCollector(store)
+    ga.collect(previous_day, "heart_rate", {"calendarDate": previous_day, "heartRateValues": [[early, 81]]})
+    ga.collect(DAY, "body_battery", {"calendarDate": DAY, "bodyBatteryValuesArray": [[late, 41]]})
+    ga.publish(source_checks=True, refresh_references=False)
+    if source == "legacy_envelope":
+        key = signal_key(DAY)
+        server.objects[key + ".gz"] = server.objects.pop(key)
+        server.metadata[key + ".gz"] = server.metadata.pop(key)
+    garmin.hr[DAY] = ({"calendarDate": DAY, "heartRateValues": None, "restingHeartRate": None}
+                      if source != "malformed_daily" else {})
+    garmin.calls.clear()
+    server.puts.clear()
+    before = dict(server.objects)
+    supplied = None if source == "exact_read" else {DAY: sleep}
+
+    if source == "changed_preimage":
+        from pipeline import night_baseline_refresh
+
+        publish = night_baseline_refresh.publish_source
+
+        def changed(store, key, data, content_type, **kwargs):
+            assert key == signal_key(DAY) and "expected_preimage" in kwargs
+            concurrent = json.loads(gzip.decompress(server.objects[key][0]))
+            concurrent["channels"]["body_battery"]["readings"][0]["value"] = 42
+            server.objects[key] = (gzip.compress(json.dumps(concurrent).encode()), '"concurrent"')
+            return publish(store, key, data, content_type, **kwargs)
+
+        monkeypatch.setattr(night_baseline_refresh, "publish_source", changed)
+        with pytest.raises(night_baseline_refresh.BaselineRefreshStop, match="Canonical source changed"):
+            latest_night.collect_heart_rate(
+                store, garmin, [DAY], timezone="Europe/Oslo", reuse_checks=True, sleep_sources=supplied)
+        assert server.puts == [] and server.objects[signal_key(DAY)][1] == '"concurrent"'
+        return
+    if source == "precollected":
+        from pipeline import recent_health
+
+        daily = DailySignalCollector(store)
+        daily.collect(DAY, "heart_rate", garmin.hr[DAY])
+        checks = daily.publish(source_checks=True, refresh_references=False)
+        report = recent_health.run(
+            days=1, store=store, garmin=garmin, night_references=True, source_only_night=True,
+            heart_rate=checks)["heart_rate"]
+        assert garmin.calls == [["sleep", DAY], ["hrv", DAY]]
+    else:
+        report = latest_night.collect_heart_rate(
+            store, garmin, [DAY], timezone="Europe/Oslo", reuse_checks=True, sleep_sources=supplied)
+        assert garmin.calls == ([["heart_rate", DAY], ["sleep", DAY]] if source == "exact_read"
+                                else [["heart_rate", DAY]])
+    assert f"refresh/checks/v1/health/signals/{DAY}.json" not in server.objects
+    assert server.objects[signal_key(previous_day)] == before[signal_key(previous_day)]
+    if source in {"malformed_daily", "wrong_sleep", "legacy_envelope", "conflicting_sleep_samples"}:
+        assert server.puts == [] and server.objects == before
+        assert "sleep_pulse_wake_dates" not in report
+        return
+    assert report["sleep_pulse_wake_dates"] == [DAY]
+    assert {"date": DAY, "status": "garmin_not_ready"} in report["source_results"]
+    day = json.loads(gzip.decompress(store.get(signal_key(DAY))))
+    pulse = day["channels"]["heart_rate"]
+    assert pulse["source_method"] == "get_sleep_data" and pulse["source_field"] == "sleepHeartRate"
+    assert pulse["sleep_wake_date"] == DAY
+    assert set(pulse["quality_flags"]) == {"partial_source", "source_completeness_unknown"}
+    assert [(r["timestamp"], r["value"], r["timestamp_field"]) for r in pulse["readings"]] == [
+        (late, 62, "sleepHeartRate[].startGMT")]
+    assert day["channels"]["body_battery"]["readings"][0]["value"] == 41
+    native = NativeNightReader(store, timezone="Europe/Oslo").night(DAY)["channels"]["heart_rate"]
+    assert [(r["source_timestamp"], r["value"]) for r in native["points"]] == [(early, 81), (late, 62)]
+
+
+def test_later_daily_pulse_keeps_its_point_over_cross_midnight_sleep_fallback(monkeypatch):
+    from pipeline.native_night import NativeNightReader
+
+    clock(monkeypatch)
+    server, garmin = NightServer(), Garmin()
+    store = sdk_store(server)
+    sleep = garmin.get_sleep_data(DAY)
+    store_day(store, "sleep", DAY, sleep)
+    prior = "2026-09-29"
+    first = int(datetime.fromisoformat(prior + "T23:59:00+00:00").timestamp() * 1000)
+    second = int(datetime.fromisoformat(DAY + "T01:00:00+00:00").timestamp() * 1000)
+    sleep["sleepHeartRate"] = [{"startGMT": first, "value": 61}, {"startGMT": second, "value": 62}]
+    for day in (prior, DAY):
+        garmin.hr[day] = {"calendarDate": day, "heartRateValues": None, "restingHeartRate": None}
+
+    latest_night.collect_heart_rate(store, garmin, [DAY], timezone="Europe/Oslo", sleep_sources={DAY: sleep})
+    wake_before_daily = server.objects[signal_key(DAY)]
+    earlier = NativeNightReader(store, timezone="Europe/Oslo").night(DAY)["channels"]["heart_rate"]
+    assert [(point["source_timestamp"], point["value"]) for point in earlier["points"]] == [
+        (first, 61), (second, 62)]
+    assert signal_key(prior) not in server.objects
+
+    ordinary = DailySignalCollector(store)
+    ordinary.collect(prior, "heart_rate", {"calendarDate": prior, "heartRateValues": [[first, 81]]})
+    ordinary.publish(source_checks=True, refresh_references=False)
+
+    later = NativeNightReader(store, timezone="Europe/Oslo").night(DAY)["channels"]["heart_rate"]
+    assert [(point["source_timestamp"], point["value"], point["timestamp_field"]) for point in later["points"]] == [
+        (first, 81, "heartRateValues[][0]"), (second, 62, "sleepHeartRate[].startGMT")]
+    assert later["quality"]["conflicting_timestamps"] == 0
+    assert server.objects[signal_key(DAY)] == wake_before_daily
 
 
 class GeneralGarmin(SummaryGarmin):
