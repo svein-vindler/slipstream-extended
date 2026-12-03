@@ -65,6 +65,8 @@ def refresh_current_night(store, wake_date, *, now=None, folder=None):
     root = Path(folder) if folder is not None else Path(tempfile.mkdtemp(prefix="fresh-night-references-"))
     root.mkdir(parents=True, exist_ok=True)
     target = _target(store)
+    from .morning_source_cache import MorningSourceCache
+    cache = MorningSourceCache(store, target, str(calendar), wake_date, root)
     # This plan is exclusively stored-reference work: no source admission is
     # called. Its account identity is the actual storage target, not a source ACK.
     job = Job.create(root / "job", wake_date, wake_date, ["hr", "hrv"], "legacy", target)
@@ -89,6 +91,7 @@ def refresh_current_night(store, wake_date, *, now=None, folder=None):
     if inventory["status"] != "inventory_complete":
         raise Stop("fresh_night_inventory_incomplete")
     workset, _ = load_bulk_workset(job, job.plan_sha, scope_ref, folder)
+    cache.seed(workset)
     plan = collection_plan(workset, carried=carried)
     # Every successful phase consumes at least one of this finite source set.
     # It is not a retry: held/unknown phases raise and the next phase is not run.
@@ -125,5 +128,7 @@ def refresh_current_night(store, wake_date, *, now=None, folder=None):
         "component_operations": {kind: published["usage"]["usage"][kind]
                                  for kind in ("get", "list", "put")},
         "workset_sha256": workset.scope_sha256}
+    cache.save(workset)
+    result["source_cache"] = cache.report()
     write(root / "RESULT.json", result)
     return result
