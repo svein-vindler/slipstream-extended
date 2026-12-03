@@ -328,3 +328,32 @@ per-object logging or trace sampling changes are introduced. This delivery does
 not measure Garmin's device-upload/finalization delay or time before a user
 asks for data. Synthetic tests establish boundaries and operation counts, not
 production performance.
+
+## Reusing stored morning reference inputs
+
+The current-night reference producer keeps one bounded derivative in the same
+private R2 bucket under `cache/night-reference-sources/v1/`. Its key binds the
+storage target and timezone; version 1 retains at most 1,600 selected sources,
+8 MiB compressed and 32 MiB decoded, for up to seven calendar days. These are
+private source bytes, never Actions artifacts or Actions cache entries. There
+is no new service, credential, job, schedule, Worker route or Garmin request.
+
+Every morning still inventories the complete declared source range. Only the
+exact selected key, quoted revision and size can reuse cached bytes, whose hash,
+encoding and bounded payload are validated before the ordinary local seeding
+seam. Current-night source checks, `.json`/`.gz` preference, latest context,
+normal computation, conditional publication, source fences and durable product
+receipts remain authoritative. The cache's date describes derivation, not a new
+Garmin check or renewed source freshness. Historical backfill and the separate
+calendar producer do not use this cache.
+
+A missing, old or known-invalid derivative takes the ordinary cold path. A
+known oversized object has no captured revision and is never replaced blindly.
+Known local write-budget exhaustion before send leaves caching pending without
+changing the completed product result. A cache update uses the original R2
+budget, one fixed-key conditional write and exact readback; a known CAS conflict
+is not retried. Authorization, transport and unknown write/readback failures
+retain ordinary failure behavior. No old capacity or unknown attempt is reset.
+The compact `source_cache` result reports adopted input count and cache-only
+physical operations/bytes separately; the caller's store also retains its normal
+cumulative counters. Cache presence never claims independent product verification.
