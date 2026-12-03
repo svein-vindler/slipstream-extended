@@ -1,5 +1,5 @@
 # Direct runtime dependencies. Update deliberately and regenerate requirements.txt.
-garminconnect==0.3.20
+garminconnect==0.3.21
 # Garmin's timezone lookup needs an IANA database on Windows; retain the marker
 # and verified hashes when regenerating the shared locks on Linux.
 tzdata==2026.6 ; sys_platform == "win32"
