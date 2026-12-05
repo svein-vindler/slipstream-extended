@@ -273,7 +273,16 @@ def run(
                 # Charge metadata to the first existing stage/root inventory.
                 publish_start(store, startup)
                 startup_saved = True
-            result = operation(store)
+            if source_only_night and name in {"refresh_summaries", "recent_health"}:
+                from .night_reference_corrections import capture
+                with capture(store) as corrections:
+                    result = operation(store)
+                if corrections is not None and corrections.deferred:
+                    report.setdefault("night_correction_admissions", []).extend(corrections.deferred)
+                    report["status"] = "partial"
+                    entry["status"] = "partial"
+            else:
+                result = operation(store)
             source_checks(result)
             references = result.get("baseline_refresh") if isinstance(result, dict) else None
             if isinstance(references, dict):
@@ -375,6 +384,9 @@ def run(
                 source_only_night=source_only_night))
             stage("recent_body", lambda store: recent_body.run(
                 max_days=3, health_csv=(data / "health_daily.csv").read_bytes(), store=store, garmin=provider.get()))
+            if source_only_night:
+                from .night_reference_corrections import run as correct_night_references
+                stage("night_reference_corrections", correct_night_references)
             if request.include_granular:
                 stage("manual_activity", lambda store: manual_activity_refresh.run(
                     baseline=baseline, summary=data / "activities.csv", run_id=request.run_id,

@@ -583,6 +583,8 @@ class _IO:
     def require_capacity(self, kind, amount=1):
         if self.observer is not None:
             require(not self.observer.state["failed"], "Prior component transport failure")
+        if time.monotonic() >= getattr(self.store, "_night_correction_deadline", math.inf):
+            raise ComponentBudgetDeferred("Known correction phase time budget")
         counts = self.counts()
         if (
             any(counts[name] > maximum for name, maximum in self.LIMITS.items())
@@ -934,6 +936,8 @@ def publish_source(store, key, data, content_type, *, encoding=None, expected_pr
             return True
         targets = affected_periods(kind, day)
         digest = hashlib.sha256(data).hexdigest()
+        capture = getattr(store, "_night_correction_capture", None)
+        correction = None
         destinations = {}
         for name, (first, last) in targets.items():
             row = queue["pending"].setdefault(
@@ -960,10 +964,34 @@ def publish_source(store, key, data, content_type, *, encoding=None, expected_pr
         rolling.invalidate(committed, kind, day)
         rolling.validate(committed)
         committed_bytes = len(canonical(committed).encode())
+        if capture is not None:
+            # Establish the ordinary source frame/inventory first. Optional
+            # scope discovery reserves all three canonical/queue readbacks.
+            require(store.can_write_group(attempts=3, byte_count=len(data)
+                + len(canonical(queue).encode()) + committed_bytes + len(targets)*2200 + 4096),
+                "Canonical source group budget deferred before intent")
+            io.require_capacity("get", 3)
+            from .night_reference_corrections import _SourceReadReserve
+            try:
+                correction = capture.plan(_SourceReadReserve(io), queue, kind, day,
+                                          previous, incoming, key, digest)
+            except ComponentBudgetDeferred:
+                capture.defer({}, "correction_discovery_budget", key, digest)
+        if correction is not None:
+            try:
+                io.require_capacity("get", 5)
+            except ComponentBudgetDeferred:
+                capture.defer(correction["targets"], "correction_admission_read_budget", key, digest)
+                correction = None
+        if correction is not None and not store.can_write_group(
+                attempts=5, byte_count=len(data) + len(canonical(queue).encode())
+                + committed_bytes + len(targets) * 2200 + 4096 + 524288):
+            capture.defer(correction["targets"], "correction_admission_budget", key, digest)
+            correction = None
         require(
             store.can_write_group(
-                attempts=3,
-                byte_count=len(data)
+                attempts=3 + (2 if correction is not None else 0),
+                byte_count=(524288 if correction is not None else 0) + len(data)
                 + len(canonical(queue).encode()) + committed_bytes
                 + len(targets) * 2200
                 + 4096,
@@ -974,8 +1002,10 @@ def publish_source(store, key, data, content_type, *, encoding=None, expected_pr
             committed_bytes + len(targets) * 2200 + 4096 <= MAX_QUEUE_BYTES,
             "Committed source queue capacity before intent",
         )
-        io.require_capacity("get", 3)
+        io.require_capacity("get", 3 + (2 if correction is not None else 0))
         revision = _save_queue(io, queue, revision)
+        if correction is not None:
+            capture.begin(io, correction)
         after = _cas(io, key, data, before, encoding=encoding)
         for name in targets:
             queue["pending"][name][destinations[name]][key] = {
@@ -987,6 +1017,10 @@ def publish_source(store, key, data, content_type, *, encoding=None, expected_pr
             rolling.register(queue, [day])
         rolling.invalidate(queue, kind, day)
         _save_queue(io, queue, revision)
+        if correction is not None:
+            capture.confirm(io, correction, key, after)
+        if capture is not None:
+            capture.committed(key, after)
         return True
     except BaselineRefreshStop:
         raise
@@ -1669,7 +1703,7 @@ def publish_prepared_rows(io, queue, revision, rows, *, report, reserve_writes=0
                 "Prepared reference channel group changed")
         proof = artifacts[0]["source_proof"]
         proof_hash = artifacts[0]["source_proof_sha256"]
-        pending = []
+        pending, verified = [], {}
         for artifact in artifacts:
             value, data, checked_proof = _prepared_value(artifact, row)
             coverage=getattr(io,'coverage_observer',None)
@@ -1685,6 +1719,8 @@ def publish_prepared_rows(io, queue, revision, rows, *, report, reserve_writes=0
             key = artifact["key"]
             before = _snapshot(io, key)
             old = _decode(before.data) if before else None
+            require("verified_products" not in report or before is not None,
+                    "Previously published correction target disappeared")
             if old is not None:
                 require(old.get("kind") == "night-baseline" and old.get("method_version") == "night-baseline-v1"
                         and old.get("args") == artifact["args"]
@@ -1716,6 +1752,7 @@ def publish_prepared_rows(io, queue, revision, rows, *, report, reserve_writes=0
                         and (unchanged or artifact["sha256"] == complete["sha256"]),
                         "Known completed reference changed")
             if complete or unchanged:
+                verified[key] = before
                 if coverage is not None:
                     coverage.stage(name,key,before)
                 report["products_unchanged"] += 1
@@ -1729,7 +1766,8 @@ def publish_prepared_rows(io, queue, revision, rows, *, report, reserve_writes=0
         if row.get("validated_progress"):
             require(row["validated_progress"] == proof_hash, "Known bounded progress source binding changed")
         records.append({"name": name, "row": row, "proof": proof, "proof_hash": proof_hash,
-                        "pending": pending, "chosen": pending})
+                        "pending": pending, "chosen": pending,
+                        "artifacts": artifacts, "verified": verified})
     chosen = []
 
     def fits(group):
@@ -1756,7 +1794,7 @@ def publish_prepared_rows(io, queue, revision, rows, *, report, reserve_writes=0
         lists = (rolling_fence_list_bound(proof,
             **({"window_days": 365} if any(item["row"].get("rolling_window") == 365 for item in group) else {}))
             if rolling_group else 4 * len(_context_months(proof["lists"])))
-        return io.counts()["list"] + 2 * lists <= 100
+        return io.counts()["list"] + 2 * lists <= io.LIMITS["list"]
 
     for record in records:
         accepted = False
@@ -1804,6 +1842,7 @@ def publish_prepared_rows(io, queue, revision, rows, *, report, reserve_writes=0
                                "revision": before.revision if before else None}
             revision = _save_queue(io, queue, revision)
             after = _cas(io, key, data, before)
+            record["verified"][key] = after
             coverage=getattr(io,'coverage_observer',None)
             if coverage is not None:
                 coverage.stage(record['name'],key,after)
@@ -1813,7 +1852,7 @@ def publish_prepared_rows(io, queue, revision, rows, *, report, reserve_writes=0
             revision = _save_queue(io, queue, revision)
             report["products_written"] += 1
     validate_current()
-    completed = []
+    completed, receipts = [], []
     for record in chosen:
         coverage=getattr(io,'coverage_observer',None)
         if coverage is not None:
@@ -1826,7 +1865,23 @@ def publish_prepared_rows(io, queue, revision, rows, *, report, reserve_writes=0
             del queue["pending"][record["name"]]
             completed.append(record["name"])
             report["periods_completed"] += 1
+            if "verified_products" in report:
+                from .night_reference_corrections import _wake_coverage
+                for artifact in record["artifacts"]:
+                    snapshot = record["verified"][artifact["key"]]
+                    value = _decode(snapshot.data)
+                    receipts.append({"name": record["name"], "key": artifact["key"],
+                        "revision": snapshot.revision, "sha256": hashlib.sha256(snapshot.data).hexdigest(),
+                        "args": artifact["args"], "nights_requested": value["nights_requested"],
+                        "contributing_nights": value["contributing_nights"], "unit": value["unit"],
+                        "source_identity": value["source_identity"], "readback_verified": True,
+                        "triggers": copy.deepcopy(report["correction_targets"][record["name"]]["triggers"]),
+                        **_wake_coverage(
+                            value, report["correction_targets"][record["name"]]["wake_dates"])})
+
     revision = _save_queue(io, queue, revision)
+    if "verified_products" in report:
+        report["verified_products"].extend(receipts)
     deferred = len(chosen) < len(records) or any(
         len(item["chosen"]) < len(item["pending"]) for item in chosen)
     if len(chosen) < len(records):
@@ -1838,7 +1893,7 @@ def refresh_pending(
     store, *, today=None, timezone=None, max_periods=MAX_PERIODS, reserve_writes=0,
     snapshot_cache=None, period_names=None, rolling_sources=None, rolling_endpoints=None,
     prepared_manifest=None, prepared_target_keys=None, batch_local_preparation=False, rolling_windows=None,
-    coverage_observer=None, calendar_periods=None,
+    coverage_observer=None, calendar_periods=None, rolling_targets=None,
 ):
     """Bounded stored-only drain with optional verified local calculation inputs.
 
@@ -1871,6 +1926,17 @@ def refresh_pending(
             require(isinstance(period, (list, tuple)) and len(period) == 2
                     and affected_periods("hrv", period[0]).get(name) == tuple(period)
                     and is_closed(period, today), "Explicit closed calendar period required")
+    if rolling_targets is not None:
+        from .night_reference_corrections import _name, _validate_target
+        require(type(rolling_targets) is dict and 1 <= len(rolling_targets) <= 10
+                and prepared_manifest is None and prepared_target_keys is None
+                and batch_local_preparation and period_names == set()
+                and rolling_sources is None and rolling_endpoints is not None and today is not None,
+                "Exact correction target scope")
+        for name, row in rolling_targets.items():
+            _validate_target(row)
+            require(name == _name(row) and row["endpoint"] in rolling_endpoints
+                    and row["endpoint"] < today, "Prior correction endpoint required")
     seal = _sealed_preparation(prepared_manifest) if prepared_manifest is not None else None
     prepared_targets = _selected_prepared_targets(prepared_manifest, prepared_target_keys)
     selected_windows = rolling.window_selection(
@@ -1897,10 +1963,38 @@ def refresh_pending(
         "pending": 0,
     }
     queue = None
+    if rolling_targets is not None:
+        report["verified_products"] = []
+        report["correction_targets"] = rolling_targets
     if seal is not None:
         report["prepared_build_seal"] = seal
     try:
         queue, revision = _read_queue(io)
+        if rolling_targets is not None:
+            changed = False
+            for name, target in rolling_targets.items():
+                n, endpoint = target["window_days"], target["endpoint"]
+                require(n in selected_windows and bool(rolling.intersect(
+                    rolling._window_eligible(queue, n), endpoint, endpoint)),
+                    "Correction lost original endpoint eligibility")
+                if name in queue["pending"]:
+                    continue
+                args = normalize_args(start_date=(date.fromisoformat(endpoint)-timedelta(days=n-1)).isoformat(),
+                                      end_date=endpoint, period="custom", channel=target["channel"])
+                require(_snapshot(io, storage_key(args)) is not None,
+                        "Previously published correction target disappeared")
+                if len(queue["pending"]) >= MAX_PENDING:
+                    raise ComponentBudgetDeferred("Correction materialization capacity")
+                queue["pending"][name] = {"rolling_window": n, "channel": target["channel"],
+                    "start_date": args["start_date"], "end_date": endpoint,
+                    "phase": "dirty", "sources": {}, "completed": {}}
+                channels = queue["rolling"]["dirty"][str(n)]
+                channels[target["channel"]] = rolling.remove_day(channels[target["channel"]], endpoint)
+                changed = True
+            if changed:
+                require(store.can_write_group(attempts=1 + reserve_writes,
+                        byte_count=len(canonical(queue).encode())), "Correction activation budget deferred")
+                revision = _save_queue(io, queue, revision)
         if calendar_periods is not None:
             missing = {name: period for name, period in calendar_periods.items()
                        if name not in queue["pending"]}
@@ -1991,7 +2085,7 @@ def refresh_pending(
         materialize_args = {"today": day, "limit": max_periods, "max_pending": MAX_PENDING,
                             "allowed_sources": allowed, "allowed_endpoints": rolling_endpoints,
                             "allowed_windows": selected_windows}
-        if not calendar_waiting and (
+        if rolling_targets is None and not calendar_waiting and (
             rolling.materialize(queue, **materialize_args) if prepared_targets is None
             else _materialize_prepared(queue, prepared_targets, **materialize_args)
         ):
@@ -2015,6 +2109,7 @@ def refresh_pending(
             )) or not row.get("rolling_window") and (period_names is None or name in period_names))
             and (row["end_date"] <= day if row.get("rolling_window")
                  else is_closed((row["start_date"], row["end_date"]), day))
+            and (rolling_targets is None or name in rolling_targets)
             and not row.get("blocked")
             and not _held(row)
             and (prepared_keys is None or row.get("rolling_window") and storage_key(normalize_args(
@@ -2053,7 +2148,7 @@ def refresh_pending(
             assembly_lists = prime_rolling_list_bound(days, **annual_kwargs)
             # Annual physical-year inventories and BOTH fresh fences share the
             # same phase budget. Legacy batch pricing remains unchanged.
-            if io.counts()["list"] + assembly_lists * (3 if annual_endpoints else 1) > 100:
+            if io.counts()["list"] + assembly_lists * (3 if annual_endpoints else 1) > io.LIMITS["list"]:
                 raise ComponentBudgetDeferred("Local cohort inventory budget deferred")
             reader.prime_rolling_sources(days, **annual_kwargs)
         for name in selected:
@@ -2120,7 +2215,7 @@ def refresh_pending(
             fence_lists = (assembly_lists if is_rolling and row.get("rolling_window") == 365
                            else _context_fence_lists(requested))
             if (not batch_local_preparation
-                    and lists_used + assembly_lists + 2 * fence_lists > 100):
+                    and lists_used + assembly_lists + 2 * fence_lists > io.LIMITS["list"]):
                 report.setdefault("budget_deferred", []).append(name)
                 break
             try:
