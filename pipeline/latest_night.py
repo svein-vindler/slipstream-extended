@@ -18,7 +18,7 @@ from .r2_store import R2BudgetError, R2Store, missing_object
 from .sources.garmin import _login
 
 
-def _checked_heart_rate(store, day, wake_date, instant, calendar):
+def _checked_heart_rate(store, day, wake_date, instant, calendar, *, snapshot_cache=None):
     from .granular import sha256
     from .signal_series import MAX_STORED_BYTES, signal_key
 
@@ -48,7 +48,54 @@ def _checked_heart_rate(store, day, wake_date, instant, calendar):
         if not missing_object(exc):
             raise
         return None
-    return proof if sha256(snapshot.data) == proof["source_sha256"] else None
+    if sha256(snapshot.data) != proof["source_sha256"]:
+        return None
+    if snapshot_cache is not None:
+        snapshot_cache[signal_key(day)] = snapshot
+    return proof
+
+
+def _night_heart_rate_checks(store, plans, instant, calendar):
+    """Preflight dated checks before provider access; judge their combined night."""
+    from .native_night import NativeNightReader, add_readings, empty_channel, finish, require
+    from .signal_series import DailySignalCollector, signal_key
+
+    snapshots = {}
+    days = sorted({day for plan in plans.values() for day in plan[3]})
+    by_date = {
+        day: _checked_heart_rate(
+            store, day, max(wake for wake, plan in plans.items() if day in plan[3]),
+            instant, calendar, snapshot_cache=snapshots)
+        for day in days
+    }
+    previous = DailySignalCollector(store)
+    for day in days:
+        if signal_key(day) not in snapshots:
+            previous._previous(day)
+    checks = {wake: {day: by_date[day] for day in plan[3]} for wake, plan in plans.items()}
+    reader = NativeNightReader(store, timezone=calendar.key, snapshot_cache=snapshots)
+    for wake, by_day in checks.items():
+        start, end = plans[wake][1:3]
+        channel = empty_channel("bpm")
+        for day, proof in by_day.items():
+            if (proof is None or start is None or end is None
+                    or datetime.fromisoformat(proof["checked_at"].replace("Z", "+00:00")) < end):
+                by_day[day] = None
+                continue
+            raw = reader.source("signals", day)[0].get("channels", {}).get("heart_rate")
+            if raw is None:
+                by_day[day] = None
+                continue
+            require(isinstance(raw, dict) and raw.get("status") in {"available", "no_data"}
+                    and raw.get("unit") == "bpm")
+            add_readings(channel, raw.get("readings"), False, start, end)
+        if start is not None and end is not None:
+            finish(channel, start, end, True)
+        # Judge the whole window without requiring each neighboring day to
+        # contain a point. A missing/early daily check still needs its own fetch.
+        if not channel["points"]:
+            checks[wake] = {day: None for day in by_day}
+    return checks
 
 
 def _sleep_pulse_channel(day, raw, accepted_sleep, occupied):
@@ -154,8 +201,9 @@ def collect_heart_rate(store, garmin, wake_dates, *, timezone=None, reuse_checks
     from .signal_series import DailySignalCollector
 
     reader = NativeNightReader(store, timezone=timezone)
-    days = sorted({source_day for wake in wake_dates
-                   for source_day in reader.heart_rate_source_dates(wake)})
+    plans = {wake: reader._night_source_plan(wake) for wake in wake_dates}
+    source_days = {wake: plan[3] for wake, plan in plans.items()}
+    days = sorted({day for selected in source_days.values() for day in selected})
     if len(days) > 7:
         raise ValueError("Recent night HR source calendar exceeds the bounded overlap")
     collector = DailySignalCollector(store)
@@ -163,11 +211,12 @@ def collect_heart_rate(store, garmin, wake_dates, *, timezone=None, reuse_checks
     reused = []
     instant = now or datetime.now(UTC)
     calendar = ZoneInfo(timezone or "UTC")
+    checks = _night_heart_rate_checks(store, plans, instant, calendar) if reuse_checks else {}
     for day in days:
         if reuse_checks:
-            proof = _checked_heart_rate(store, day, max(wake_dates), instant, calendar)
-            if proof is not None:
-                reused.append(proof)
+            proofs = [checks[wake][day] for wake, selected in source_days.items() if day in selected]
+            if proofs and all(proof is not None for proof in proofs):
+                reused.append(proofs[-1])
                 continue
         try:
             garmin = garmin or (login or _login)()
@@ -187,7 +236,14 @@ def collect_heart_rate(store, garmin, wake_dates, *, timezone=None, reuse_checks
         else "import_error" if any(row["status"] in {"invalid_response", "import_error"}
                                   for row in result["source_results"])
         else "garmin_not_ready")
-    return use_sleep_pulse(store, garmin, wake_dates, result, timezone=timezone, sleep_sources=sleep_sources)
+    result = use_sleep_pulse(store, garmin, wake_dates, result, timezone=timezone, sleep_sources=sleep_sources)
+    if reuse_checks and result["status"] == "stored" and len(reused) != len(days):
+        current = NativeNightReader(store, timezone=timezone)
+        if any(not current.night(wake)["channels"]["heart_rate"]["points"] for wake in wake_dates):
+            # A valid daily curve can still have no points in the finished night.
+            # Keep its data/receipt, without widening the daily-placeholder fallback.
+            result["status"] = "garmin_not_ready"
+    return result
 
 
 def refresh_references(store, wake_dates, *, rolling_windows=None, fresh_endpoint=None):
