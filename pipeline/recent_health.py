@@ -119,7 +119,8 @@ def run(
                 if heart_rate is not None else collect_heart_rate(
                     store, garmin, wake_dates, timezone=timezone, reuse_checks=True, sleep_sources=sleep_sources))
             hr_results = report["heart_rate"].get("source_results", [])
-            if any(row["status"] != "stored" for row in hr_results):
+            if report["heart_rate"].get("status") == "garmin_not_ready" or any(
+                    row["status"] != "stored" for row in hr_results):
                 report["status"] = "partial"
             report["baseline_refresh"] = (
                 {"status": "not_run_source_failure"} if any(
