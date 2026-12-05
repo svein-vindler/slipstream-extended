@@ -38,7 +38,7 @@ _STATUSES = frozenset({
 _STAGES = frozenset({
     "restore_summaries", "latest_activity", "latest_night", "activity_baseline", "historical_health",
     "export_summaries", "refresh_summaries", "recent_health", "recent_body", "manual_activity",
-    "training_context", "health_indexes",
+    "training_context", "health_indexes", "night_reference_corrections",
 })
 _STREAMS = ("sleep", "hrv", "body-composition", "body_composition", "activities", "health")
 

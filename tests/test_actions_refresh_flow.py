@@ -220,7 +220,8 @@ def test_actual_night_entry_stores_sources_and_defers_reference_products(monkeyp
     server, source = NightServer(), GeneralGarmin()
     result = refresh.main(store_factory=lambda: sdk_store(server), login=lambda: source)
     assert [row['stage'] for row in result['stages']] == [
-        'restore_summaries', 'refresh_summaries', 'recent_health', 'recent_body', 'health_indexes']
+        'restore_summaries', 'refresh_summaries', 'recent_health', 'recent_body',
+        'night_reference_corrections', 'health_indexes']
     assert (tmp_path / 'data/activities.csv').exists()
     assert (tmp_path / 'data/health_daily.csv').exists()
     assert not any(key.startswith('backfill/') for key in server.objects)
