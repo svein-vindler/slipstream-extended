@@ -418,13 +418,21 @@ def test_refresh_morning_entry_emits_safe_login_failure_without_general_restore(
 
 def test_refresh_actual_general_pipeline_reports_partial_without_failing_the_command(tmp_path):
     result, receipt, observation = invoke(
-        tmp_path, "refresh.yml", event="schedule", scenario="summary_source_error")
+        tmp_path, "refresh.yml", event="schedule", scenario="summary_source_error", cron="15 3 * * *")
     assert result.returncode == 0 and receipt["command_outcome"] == "success"
     assert receipt["data_outcome"] == "partial"
     assert observation["logins"] == 1
-    assert [row["stage"] for row in observation["diagnostics"]["stages"]] == [
-        "restore_summaries", "refresh_summaries", "recent_health", "recent_body", "health_indexes",
+    stages = observation["diagnostics"]["stages"]
+    assert [row["stage"] for row in stages] == [
+        "restore_summaries", "refresh_summaries", "recent_health", "recent_body",
+        "night_reference_corrections", "health_indexes",
     ]
+    correction = stages[-2]
+    assert correction["status"] == "complete"
+    assert correction["baseline_refresh"] == {"status": "not_run", "selected_remaining": 0}
+    assert correction["garmin_connectapi_calls"] == 0
+    assert not any(key.startswith("health/night-products/v1/baseline/") for key in observation["writes"])
+    assert "health/night-products/v1/night-corrections.json" not in observation["writes"]
 
 
 def test_documented_created_run_queue_retains_and_executes_all_four_real_entries(tmp_path):
