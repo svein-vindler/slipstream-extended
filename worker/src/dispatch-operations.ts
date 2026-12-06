@@ -72,6 +72,21 @@ export type DispatchOperation = DispatchIdentity & {
   terminal_inspection_used?: true;
   overlap_reconcile_used?: true;
 };
+const TARGETED_OBSERVATION_TTL_MS = 2 * 60 * 60_000;
+
+function isStartupCandidate(op: DispatchOperation, runId: number | null, requestedAt: unknown, admittedAt: number): boolean {
+  return op.dispatch_state === "candidate" && op.descriptor !== null
+    && op.startup_receipt === null && op.candidate_run_id !== null && op.candidate_run_id === runId
+    && Number.isSafeInteger(admittedAt) && admittedAt >= 0 && requestedAt === admittedAt;
+}
+
+export function finalStartupPollDelay(op: DispatchOperation,
+  job: { polls: number; expires_at: number; run_id: number | null }, requestedAt: unknown, nowMs: number): number {
+  const admittedAt = job.expires_at - TARGETED_OBSERVATION_TTL_MS;
+  return job.polls === 2 && isStartupCandidate(op, job.run_id, requestedAt, admittedAt)
+    ? Math.max(0, admittedAt + 90_000 - nowMs) : 0;
+}
+
 const claimSchema = z.strictObject({ claim_id: z.uuid(), claim_revision: z.number().int().safe().nonnegative(),
   intent: z.enum(["initial", "shared", "status", "terminal_inspection", "overlap_reconcile"]), run_get_limit: z.number().int().min(1).max(5),
   run_gets_used: z.number().int().min(0).max(5), receipt_used: z.boolean(), report_used: z.boolean(), diagnostics_used: z.boolean(),
@@ -290,7 +305,7 @@ export class DispatchOperations {
     reserveReconcile: (operationId: string, now: number) =>
       { acquired: boolean; retryAfterMs?: number; reason?: "cooldown" | "daily_limit" }):
     { acquired: boolean; operation: DispatchOperation | null; claim?: DispatchClaim; retryAfterMs?: number;
-      reason?: "cooldown" | "daily_limit" } {
+      startupWindowPending?: true; reason?: "cooldown" | "daily_limit" } {
     if (!Number.isFinite(nowMs) || !["initial", "shared", "status", "terminal_inspection", "overlap_reconcile"].includes(intent)) throw new Error("Invalid dispatch claim.");
     const op = this.current(identity);
     if (!op || !this.owns(op) || op.read_claim || op.evidence_conflict || !("startup_receipt" in op)) return { acquired: false, operation: op };
@@ -325,10 +340,8 @@ export class DispatchOperations {
       let request: { requestedAt?: unknown; kind?: unknown; date?: unknown; activityId?: unknown; newExpected?: unknown } | undefined;
       try { request = JSON.parse(job.request); } catch { /* Legacy or unknown request. */ }
       const requestedAt = request?.requestedAt;
-      const admittedAt = job.expires_at - 2 * 60 * 60_000;
-      const startupCandidate = op.dispatch_state === "candidate" && op.descriptor !== null
-        && op.startup_receipt === null && op.candidate_run_id !== null && op.candidate_run_id === job.run_id
-        && Number.isSafeInteger(admittedAt) && admittedAt >= 0 && requestedAt === admittedAt;
+      const admittedAt = job.expires_at - TARGETED_OBSERVATION_TTL_MS;
+      const startupCandidate = isStartupCandidate(op, job.run_id, requestedAt, admittedAt);
       startupCheck = startupCandidate && (job.polls === 3 || nowMs >= job.expires_at)
         && (intent === "terminal_inspection" || intent === "overlap_reconcile");
       if (intent === "overlap_reconcile") {
@@ -413,8 +426,12 @@ export class DispatchOperations {
           const key = "targeted-poll:" + op.operation_id;
           const lease = this.storage.sql.exec<{ expires_at: number }>(
             "SELECT expires_at FROM refresh_leases WHERE lease_key = ?", key).toArray()[0];
-          if (lease && lease.expires_at > nowMs) return { acquired: false, operation: op,
-            retryAfterMs: Math.min(25_000, lease.expires_at - nowMs) };
+          const leaseDelay = lease ? Math.max(0, Math.min(25_000, lease.expires_at - nowMs)) : 0;
+          // Preserve the final ticket for a direct ACK still lacking startup proof.
+          const startupDelay = finalStartupPollDelay(op, job, requestedAt, nowMs);
+          if (startupDelay > 0) return { acquired: false, operation: op, startupWindowPending: true,
+            retryAfterMs: Math.max(startupDelay, leaseDelay) };
+          if (leaseDelay > 0) return { acquired: false, operation: op, retryAfterMs: leaseDelay };
           if (!reserveStatus(key, nowMs, 25_000)) throw new Error("Targeted status admission changed.");
         }
         this.storage.sql.exec("UPDATE fresh_jobs SET polls = polls + 1 WHERE request_id = ? AND polls < 3", op.operation_id);

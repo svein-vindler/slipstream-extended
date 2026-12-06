@@ -57,8 +57,12 @@ it does not establish a particular complete, fresh activity/night package.
 ## Budgets and aliases
 
 - Targeted `fresh_jobs.polls` is the sole three-ticket authority for automatic
-  windows. Normal admitted
-  claims allow at most two run GETs; after the original two-hour expiry only an
+  windows. The 25-second lease still spaces admitted observations. When the
+  modern targeted job has a direct acknowledgement and no verified startup
+  receipt, the third ticket opens at least 90 seconds after the recorded
+  admission. Earlier calls during that hold return polling guidance for the same
+  request without waiting or making control reads. Normal admitted claims allow
+  at most two run GETs. After the original two-hour expiry only an
   explicit status request can spend a remaining ticket, with at most one run GET.
   No automatic polling window starts after expiry. A new explicit sync request
   has the separate bounded overlap lane described below.
