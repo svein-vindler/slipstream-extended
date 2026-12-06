@@ -165,11 +165,13 @@ only `get_sleep_data(wake_date)` and `get_hrv_data(wake_date)`.
 Use `refresh_status(request_id=...)` for follow-up. A run ID can also resolve a
 known targeted job. There are at most three short automatic polling windows per job.
 For modern targeted requests, the coordinator spaces admitted observations by
-25 seconds using its existing durable lease table. An early follow-up waits
-server-side for the remaining delay without spending another ticket or issuing
-control reads. Admission is rechecked after waiting, including concurrent callers;
-each call waits at most twice and cannot exceed the same three-ticket budget.
-This is not a retry of a failed control read and does not confirm startup by itself.
+at least 25 seconds using its existing durable lease table. For a targeted
+dispatch with a direct acknowledgement and no verified startup receipt, the
+third observation is also held until at least 90 seconds from admission. An
+early call during this hold returns the remaining delay without sleeping,
+spending a ticket or issuing control reads. An early call limited only by the
+25-second lease may wait on the server, at most twice, and rechecks admission
+after each wait. Neither delay confirms startup.
 Legacy requests and the separate general-refresh contract are unchanged. Stop when
 `should_continue_polling=false`, even if `terminal=false`, and report the
 retry guidance. Default calls, including `terminal_inspection=false`, do not add
@@ -184,8 +186,10 @@ duplicate dispatch while the existing job is unconfirmed or still active.
 
 For a newly acknowledged targeted dispatch, a confirmed absent startup receipt
 is normal bounded waiting, not a rejected dispatch. While a status ticket and
-the observation deadline remain, the result uses `awaiting_startup_receipt`,
-`should_continue_polling=true` and `poll_after_seconds=25`. A verified queued or
+the observation deadline remain, the result uses `awaiting_startup_receipt`
+and `should_continue_polling=true`. Follow the returned `poll_after_seconds`.
+For observations at 0 and 25 seconds, the second result advises waiting 65
+seconds for the final window. A verified queued or
 running job can likewise continue within that same budget. Neither case claims
 a current source check or a ready package. Invalid/mismatching receipts, failed
 reads, conflicting revisions, unacknowledged POSTs and exhausted tickets still

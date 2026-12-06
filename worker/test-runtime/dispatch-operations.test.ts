@@ -40,19 +40,22 @@ it("startup polling: spaces automatic windows without spending a ticket on an ea
   expect(second.acquired).toBe(true);
   await stub.finishDispatchRead(identity, second.claim!, second.operation!.revision, null, now + 25_000);
   expect(await stub.claimDispatchRead(identity, "shared", "other-actor", now + 25_001))
-    .toMatchObject({ acquired: false, retryAfterMs: 24_999 });
+    .toMatchObject({ acquired: false, startupWindowPending: true, retryAfterMs: 64_999 });
+  await evictDurableObject(stub);
+  expect(await stub.claimDispatchRead(identity, "status", "synthetic-actor", now + 89_999))
+    .toMatchObject({ acquired: false, startupWindowPending: true, retryAfterMs: 1 });
   expect(await stub.freshJob(identity.operation_id)).toMatchObject({ polls: 2, state: "active" });
 
   const simultaneous = await Promise.all([
-    stub.claimDispatchRead(identity, "status", "synthetic-actor", now + 50_000),
-    stub.claimDispatchRead(identity, "status", "other-actor", now + 50_000),
+    stub.claimDispatchRead(identity, "status", "synthetic-actor", now + 90_000),
+    stub.claimDispatchRead(identity, "status", "other-actor", now + 90_000),
   ]);
   expect(simultaneous.filter(value => value.acquired)).toHaveLength(1);
   const third = simultaneous.find(value => value.acquired)!;
-  await stub.finishDispatchRead(identity, third.claim!, third.operation!.revision, null, now + 50_000);
+  await stub.finishDispatchRead(identity, third.claim!, third.operation!.revision, null, now + 90_000);
   await evictDurableObject(stub);
   expect(await stub.freshJob(identity.operation_id)).toMatchObject({ polls: 3, state: "active" });
-  expect((await stub.claimDispatchRead(identity, "status", "synthetic-actor", now + 75_000)).acquired).toBe(false);
+  expect((await stub.claimDispatchRead(identity, "status", "synthetic-actor", now + 115_000)).acquired).toBe(false);
 });
 
 it("startup polling: starts the delay at the admitted observation, not before a slow dispatch", async () => {

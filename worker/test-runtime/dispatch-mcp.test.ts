@@ -112,11 +112,9 @@ it.each(["2025-03-26", "2026-07-28"])("startup polling: waits for delayed real-f
   expect(counts.github_get).toBe(0);
   expect(await coordinator.freshJob(first.request_id)).toMatchObject({ polls: 2 });
 
-  timers.mockClear(); settled = false;
-  const thirdPending = call("refresh_status", { request_id: first.request_id }, protocol)
-    .then(value => { settled = true; return value; });
-  await vi.waitFor(() => expect(settled || timers.mock.calls.some(([, delay]) =>
-    Number(delay) > 10_000 && Number(delay) <= 25_000)).toBe(true));
+  const early = await call("refresh_status", { request_id: first.request_id }, protocol);
+  expect(early).toMatchObject({ should_continue_polling: true, terminal: false });
+  expect(await coordinator.freshJob(first.request_id)).toMatchObject({ polls: 2 });
   await vi.advanceTimersByTimeAsync(6_000);
   // Independent literal matches the actual Python receipt format, not a
   // receipt computed from the coordinator's private implementation.
@@ -131,15 +129,106 @@ it.each(["2025-03-26", "2026-07-28"])("startup polling: waits for delayed real-f
     kind: "latest-night", wake_date: DAY, scope: `night/${DAY}`,
     checked_at: new Date(NOW + 43_000).toISOString(), source_checked: false,
     status: "pending", sleep_status: "not_checked", hrv_status: "not_checked" }));
-  await vi.advanceTimersByTimeAsync(19_000);
-  const third = await thirdPending;
+  vi.setSystemTime(NOW + 90_000);
+  const third = await call("refresh_status", { request_id: first.request_id }, protocol);
   expect(third).toMatchObject({ terminal: true, should_continue_polling: false, data_ready: false,
     sync_status: { job_state: "completed", job_start_confirmed: true, current_job_source_checked: false },
     dispatch_status: { state: "verified_terminal", duplicate_guard_held: false } });
-  expect(Date.now()).toBeGreaterThanOrEqual(NOW + 50_000);
+  expect(Date.now()).toBe(NOW + 90_000);
   expect(await coordinator.freshJob(first.request_id)).toMatchObject({ polls: 3, state: "completed" });
   expect(counts.github_post).toBe(1); expect(counts.github_get).toBe(1);
 });
+
+for (const protocol of ["2025-03-26", "2026-07-28"]) {
+  it.each(["completed", "slow_queue", "wrong_receipt"] as const)(
+    "preserves the final targeted activity ticket for a late %s through " + protocol, async outcome => {
+      startupOnAck = false;
+      provider = async (input, init) => {
+        if (init?.method === "POST") return Response.json({ workflow_run_id: 55 });
+        expect(String(input)).toMatch(/\/actions\/runs\/55$/);
+        const completed = outcome === "completed" && Date.now() >= NOW + 73_000;
+        return Response.json({ id: 55, status: completed ? "completed" : "queued",
+          conclusion: completed ? "success" : null, event: "workflow_dispatch",
+          path: ".github/workflows/refresh.yml", repository: { full_name: "synthetic/slipstream" },
+          head_repository: { full_name: "synthetic/slipstream" }, head_branch: "main", head_sha: "a".repeat(40),
+          created_at: new Date(NOW).toISOString(), updated_at: new Date(NOW + (completed ? 73_000 : 0)).toISOString(),
+          html_url: "https://github.com/synthetic/slipstream/actions/runs/55" });
+      };
+      const pending = await call("sync_latest_activity", {
+        activity_id: "73", expected_date: DAY, new_activity_expected: true,
+      }, protocol);
+      expect(pending).toMatchObject({ data_ready: false, should_continue_polling: true, poll_after_seconds: 25 });
+      const args = { request_id: pending.request_id };
+      vi.mocked(Date.now).mockReturnValue(NOW + 25_000);
+      const second = await call("refresh_status", args, protocol);
+      vi.mocked(Date.now).mockReturnValue(NOW + 50_000);
+      expect(await call("refresh_status", args, protocol)).toMatchObject({
+        request_id: pending.request_id, reason: "awaiting_startup_receipt", data_ready: false, terminal: false,
+        should_continue_polling: true, poll_after_seconds: 40,
+        dispatch_status: { state: "candidate", duplicate_guard_held: true },
+        sync_status: { next_action: "check_later", job_start_confirmed: null, current_job_source_checked: null },
+      });
+      expect(second).toMatchObject({ should_continue_polling: true, poll_after_seconds: 65 });
+      expect(await coordinator.freshJob(pending.request_id)).toMatchObject({ polls: 2, state: "active" });
+      expect(counts).toMatchObject({ github_post: 1, github_get: 0, r2_control_get: 2 });
+
+      vi.mocked(Date.now).mockReturnValue(NOW + (outcome === "slow_queue" ? 84_000 : 52_000));
+      await writeStartup(pending.request_id, outcome === "wrong_receipt" ? 66 : 55);
+      if (outcome === "completed") {
+        vi.mocked(Date.now).mockReturnValue(NOW + 69_000);
+        await env.SLIPSTREAM_DATA.put("refresh/reports/55.json", JSON.stringify({
+          schema_version: 1, kind: "latest-activity", source_checked: true,
+          scope: "activity/" + DAY + "/73/new", checked_at: new Date(Date.now()).toISOString(),
+          status: "ready", activity_id: "garmin-73", activity_date: DAY,
+          activity_started_at_utc: DAY + "T10:00:00Z", activity_started_at_garmin_local: DAY + "T12:00:00",
+          expected_date: DAY, already_in_slipstream: false, activity_name: null,
+          summary_updated: true, files_ready: true, file_status: "ready", coach_status: "ready",
+        }));
+        await env.SLIPSTREAM_DATA.put("refresh/diagnostics/v1/55.json", JSON.stringify({
+          schema_version: 1, kind: "refresh-diagnostics", mode: "activity", status: "complete",
+          started_at: new Date(NOW + 12_000).toISOString(), finished_at: new Date(NOW + 69_000).toISOString(),
+          elapsed_ms: 57_000, login_ms: null, source_checks: [], stages: [],
+        }));
+      }
+
+      // An early call even one second before the floor must return without sleeping.
+      vi.mocked(Date.now).mockReturnValue(NOW + 89_000);
+      const timers = vi.spyOn(globalThis, "setTimeout");
+      expect(await call("refresh_status", args, protocol)).toMatchObject({
+        should_continue_polling: true, poll_after_seconds: 1, terminal: false,
+      });
+      expect(timers.mock.calls.some(([, delay]) => delay === 1000)).toBe(false);
+      timers.mockRestore();
+      expect(counts).toMatchObject({ github_post: 1, github_get: 0, r2_control_get: 2 });
+
+      vi.mocked(Date.now).mockReturnValue(NOW + 90_000);
+      const final = await call("refresh_status", args, protocol);
+      expect(final).toMatchObject({ request_id: pending.request_id, should_continue_polling: false,
+        data_ready: false, terminal: outcome === "completed",
+        dispatch_status: { duplicate_guard_held: outcome !== "completed" },
+      });
+      if (outcome === "completed") expect(final).toMatchObject({
+        dispatch_status: { state: "verified_terminal" },
+        sync_status: { job_state: "completed", job_conclusion: "success", current_job_source_checked: true },
+        pipeline_diagnostics: { started_at: new Date(NOW + 12_000).toISOString() },
+      });
+      if (outcome === "slow_queue") expect(final).toMatchObject({
+        dispatch_status: { state: "verified_active" }, sync_status: { job_state: "queued", job_start_confirmed: true },
+      });
+      if (outcome === "wrong_receipt") expect(final).toMatchObject({
+        reason: "dispatch_unconfirmed", sync_status: { job_state: "unknown", job_start_confirmed: null },
+      });
+      expect(await coordinator.freshJob(pending.request_id)).toMatchObject({
+        polls: 3, state: outcome === "completed" ? "completed" : "active",
+      });
+      expect(counts).toMatchObject({ github_post: 1, github_get: outcome === "wrong_receipt" ? 0 : 1,
+        r2_control_get: outcome === "completed" ? 5 : 3, r2_put: 0 });
+      const afterFinal = { ...counts };
+      await call("refresh_status", args, protocol);
+      expect(counts).toMatchObject({ github_post: 1, github_get: afterFinal.github_get,
+        r2_control_get: afterFinal.r2_control_get });
+    });
+}
 
 for (const kind of ["night", "activity"] as const) {
 it.each(["2025-03-26", "2026-07-28"])(`keeps a newly acknowledged targeted job pollable while its ${kind} startup receipt is delayed through %s`, async protocol => {
@@ -190,7 +279,7 @@ it.each(["2025-03-26", "2026-07-28"])(`keeps a newly acknowledged targeted job p
 }
 
 for (const protocol of ["2025-03-26", "2026-07-28"]) {
-it("requires an explicit later terminal inspection after three ordinary checks without claiming ready data through " + protocol, async ({ task }) => {
+it.for(["expired", "pre-rollout"] as const)("requires explicit terminal inspection for an exhausted %s job through " + protocol, async (scenario, { task }) => {
   startupOnAck = false;
   provider = async (_input, init) => {
     if (init?.method === "POST") return Response.json({ workflow_run_id: 55 });
@@ -203,7 +292,14 @@ it("requires an explicit later terminal inspection after three ordinary checks w
   const pending = await call("sync_latest_night", { wake_date: DAY }, protocol);
   vi.mocked(Date.now).mockReturnValue(NOW + 25_000);
   await call("refresh_status", { request_id: pending.request_id }, protocol);
-  vi.mocked(Date.now).mockReturnValue(NOW + 50_000);
+  if (scenario === "pre-rollout") {
+    // The previous schedule spent the final ticket at +50s and left this row active.
+    vi.mocked(Date.now).mockReturnValue(NOW + 50_000);
+    await runInDurableObject(coordinator, (_instance, state) => state.storage.sql.exec(
+      "UPDATE fresh_jobs SET polls = 3 WHERE request_id = ?", pending.request_id).toArray());
+  } else {
+    vi.mocked(Date.now).mockReturnValue(NOW + 90_000);
+  }
   const exhausted = await call("refresh_status", { request_id: pending.request_id }, protocol);
   expect(exhausted).toMatchObject({ terminal: false, should_continue_polling: false, data_ready: false,
     dispatch_status: { duplicate_guard_held: true } });
@@ -213,7 +309,7 @@ it("requires an explicit later terminal inspection after three ordinary checks w
   await env.SLIPSTREAM_DATA.put("refresh/reports/55.json", JSON.stringify({ schema_version: 1, kind: "latest-night",
     wake_date: DAY, scope: `night/${DAY}`, checked_at: new Date(NOW).toISOString(), source_checked: false,
     status: "pending", sleep_status: "not_checked", hrv_status: "not_checked" }));
-  vi.mocked(Date.now).mockReturnValue(NOW + 3 * 60 * 60_000);
+  vi.mocked(Date.now).mockReturnValue(NOW + (scenario === "expired" ? 3 * 60 * 60_000 : 73_000));
   const beforeDefault = { ...counts };
   const defaultStatus = await call("refresh_status", { request_id: pending.request_id }, protocol);
   expect(defaultStatus).toMatchObject({ terminal: false, should_continue_polling: false, data_ready: false,
@@ -248,7 +344,7 @@ it.each(["2025-03-26", "2026-07-28"])("does not refund or extend the three targe
   const pending = await call("sync_latest_night", { wake_date: DAY }, protocol);
   vi.mocked(Date.now).mockReturnValue(NOW + 25_000);
   expect((await call("refresh_status", { request_id: pending.request_id }, protocol)).should_continue_polling).toBe(true);
-  vi.mocked(Date.now).mockReturnValue(NOW + 50_000);
+  vi.mocked(Date.now).mockReturnValue(NOW + 90_000);
   const exhausted = await call("refresh_status", { request_id: pending.request_id }, protocol);
   expect(exhausted).toMatchObject({ terminal: false, should_continue_polling: false,
     dispatch_status: { duplicate_guard_held: true }, sync_status: { job_start_confirmed: null } });
@@ -332,7 +428,7 @@ async function spendNightWindows(protocol: string) {
   const pending = await call("sync_latest_night", { wake_date: DAY }, protocol);
   vi.mocked(Date.now).mockReturnValue(NOW + 25_000);
   await call("refresh_status", { request_id: pending.request_id }, protocol);
-  vi.mocked(Date.now).mockReturnValue(NOW + 50_000);
+  vi.mocked(Date.now).mockReturnValue(NOW + 90_000);
   await call("refresh_status", { request_id: pending.request_id }, protocol);
   expect(await coordinator.freshJob(pending.request_id)).toMatchObject({ state: "active", polls: 3 });
   return pending.request_id as string;
@@ -349,7 +445,7 @@ for (const protocol of ["2025-03-26", "2026-07-28"]) {
     expect(await coordinator.dispatchOperation(pending.request_id)).toEqual(beforeEarly);
     expect(await coordinator.freshJob(pending.request_id)).toMatchObject({ polls: 1, state: "active" });
     expect(counts.r2_control_get).toBe(earlyControl);
-    for (const offset of [25_000, 50_000]) {
+    for (const offset of [25_000, 90_000]) {
       vi.mocked(Date.now).mockReturnValue(NOW + offset);
       await call("refresh_status", { request_id: pending.request_id }, protocol);
     }

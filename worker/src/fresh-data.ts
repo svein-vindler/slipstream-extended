@@ -1,6 +1,6 @@
 import { DispatchReader, type DispatchObservation } from "./dispatch-reader";
 import { dispatchNeverStarted, dispatchStatus, dispatchStatusSchema } from "./dispatch-status";
-import type { DispatchClaim, DispatchDescriptor, DispatchOperation } from "./dispatch-operations";
+import { finalStartupPollDelay, type DispatchClaim, type DispatchDescriptor, type DispatchOperation } from "./dispatch-operations";
 import { readCurrentCoachInput } from "./coach-selection";
 import { activityCalendarYears, localCalendarDay, sourceUtcClock, supportedActivityCalendarContract } from "./activity-clock";
 /** R2-first, explicitly authorized recent activity/night retrieval. */
@@ -579,7 +579,8 @@ export class FreshDataService {
     // Only an early admission can wait: never retry failed/unknown control I/O.
     // The coordinator atomically keeps the same three observation tickets.
     for (let waits = 0; waits < 2 && observed.retryAfterMs !== undefined; waits++) {
-      if (!Number.isSafeInteger(observed.retryAfterMs) || observed.retryAfterMs <= 0 || observed.retryAfterMs > 25_000) break;
+      if (observed.startupWindowPending || !Number.isSafeInteger(observed.retryAfterMs)
+        || observed.retryAfterMs <= 0 || observed.retryAfterMs > 25_000) break;
       await this.sleeper(observed.retryAfterMs);
       const current = await coordinator.dispatchOperation(job.request_id);
       if (!current || current.owner_key !== operation.owner_key || current.owner_token !== operation.owner_token) break;
@@ -591,7 +592,7 @@ export class FreshDataService {
       if (snapshot.complete) snapshot.status = "source_stale";
     }
     if (observed.fresh && observed.run) {
-      const polling = observed.run.status !== "completed" && await this.canContinueJob(job);
+      const polling = observed.run.status !== "completed" && Boolean(await this.pollableJob(job));
       const status = syncStatus({ kind: request.kind, snapshot, run: observed.run, pipeline: observed.pipeline,
         polling,
         sourceChecked: typeof observed.report.source_checked === "boolean" ? observed.report.source_checked : undefined,
@@ -605,15 +606,21 @@ export class FreshDataService {
           ...(observed.run.conclusion !== "success" ? { data_ready: false, activity_ready: request.kind === "activity" ? false : null } : {}) });
     }
     const status = syncStatus({ kind: request.kind, snapshot });
-    if (observed.awaiting_receipt && observed.operation.dispatch_state === "candidate"
+    if ((observed.awaiting_receipt || observed.startupWindowPending) && observed.operation.dispatch_state === "candidate"
       && observed.operation.candidate_run_id !== null) {
-      if (await this.canContinueJob(job)) {
+      const current = await this.pollableJob(job);
+      if (current) {
+        const delay = observed.startupWindowPending ? observed.retryAfterMs ?? 25_000
+          : Math.max(25_000, finalStartupPollDelay(observed.operation, current, request.requestedAt, this.now()));
+        const message = observed.startupWindowPending
+          ? "The final startup receipt check is not due yet. Check the same request after the stated delay."
+          : "The dispatch is awaiting its workflow startup receipt. Check the same request after the stated delay; no new sync is needed.";
         status.job_state = "unknown"; status.job_start_confirmed = null;
         status.current_job_source_checked = null; status.current_job_source_checked_at = null;
         status.polling_state = "continue"; status.next_action = "check_later";
-        return this.response(snapshot, "The dispatch is awaiting its workflow startup receipt. Check the same request after the stated delay; no new sync is needed.",
+        return this.response(snapshot, message,
           { accepted, available: false, request_id: job.request_id, terminal: false, data_ready: false,
-            should_continue_polling: true, poll_after_seconds: 25, reason: "awaiting_startup_receipt",
+            should_continue_polling: true, poll_after_seconds: Math.ceil(delay / 1000), reason: "awaiting_startup_receipt",
             sync_status: status, dispatch_status: dispatchStatus(observed.operation, false) });
       }
     }
@@ -647,9 +654,9 @@ export class FreshDataService {
         reason: "dispatch_unconfirmed", sync_status: status, dispatch_status: dispatchStatus(observed.operation) });
   }
 
-  private async canContinueJob(job: FreshJob): Promise<boolean> {
+  private async pollableJob(job: FreshJob): Promise<FreshJob | null> {
     const current = await this.env.REFRESH_COORDINATOR.getByName("global").freshJob(job.request_id);
     return current?.state === "active" && current.polls < 3 && this.now() < current.expires_at
-      && current.scope === job.scope && current.request === job.request;
+      && current.scope === job.scope && current.request === job.request ? current : null;
   }
 }

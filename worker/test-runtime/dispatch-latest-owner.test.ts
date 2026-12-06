@@ -112,7 +112,7 @@ it.each(["status", "overlap", "assigned", "ran", "rerun", "foreign", "unknown", 
     const identity = { operation_id: id, owner_key: "targeted:" + selected.scope, owner_token: id };
     await coordinator.mergeDispatchPost(identity, { kind: "ack_candidate", run_id: 55 }, started);
     for (let poll = 1; poll <= 3; poll++) {
-      const time = started + poll * 26_000;
+      const time = started + (poll === 3 ? 90_000 : poll * 26_000);
       const read = await coordinator.claimDispatchRead(identity, "status", "synthetic-actor", time);
       expect(read.acquired).toBe(true);
       await coordinator.finishDispatchRead(identity, read.claim!, read.operation!.revision, null, time);
