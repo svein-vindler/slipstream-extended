@@ -20,6 +20,11 @@ const NEGATIVE_TTL_MS = 2 * 60_000;
 const SMALL = { stored: 64 * 1024, decoded: 64 * 1024 };
 const datePattern = /^\d{4}-\d{2}-\d{2}$/;
 export const requestIdSchema = z.string().uuid();
+export const activityStatusCheckSchema = z.strictObject({
+  tool: z.literal("refresh_status"),
+  request_id: requestIdSchema,
+  minimum_wait_seconds: z.number().int().positive(),
+}).describe("Next read-only status check for the same pending activity in this turn. Wait at least the stated seconds and pass only request_id.");
 export const freshnessSchema = z.object({
   scope: z.string(), status: z.string(), complete: z.boolean(),
   source_checked_at: z.string().nullable(), source_age_seconds: z.number().nullable(),
@@ -438,13 +443,22 @@ export class FreshDataService {
     const diagnostics = { ...this.diagnostics, elapsed_ms: Math.round(performance.now() - this.startedAt) };
     console.log(JSON.stringify({ event: "fresh_data_read", kind: snapshot.scope.split("/")[0],
       status: snapshot.status, request_id: extra.request_id ?? null, ...diagnostics }));
+    const activity = snapshot.scope.startsWith("activity/");
+    const next = activity && extra.terminal === false && extra.should_continue_polling === true
+      ? activityStatusCheckSchema.safeParse({
+        tool: "refresh_status", request_id: extra.request_id, minimum_wait_seconds: extra.poll_after_seconds,
+      }) : null;
     return { accepted: false, message, terminal: true, data_ready: ready,
-      should_continue_polling: false, activity_ready: snapshot.scope.startsWith("activity/") ? ready : null,
+      should_continue_polling: false, activity_ready: activity ? ready : null,
       freshness: snapshot, diagnostics,
       sync_status: syncStatus({ kind: snapshot.scope.startsWith("night/") ? "night" : "activity",
         snapshot, run: extra.run as RefreshRun | null | undefined, accepted: extra.accepted === true,
         polling: extra.should_continue_polling === true, reason: typeof extra.reason === "string" ? extra.reason : undefined }),
-      latency: latency(null), ...extra };
+      latency: latency(null), ...extra,
+      ...(next?.success ? {
+        next_status_check: next.data,
+        message: message + ` Continue in the same turn. Wait at least ${next.data.minimum_wait_seconds} seconds, then call refresh_status with this request_id only.`,
+      } : {}) };
   }
 
   async completedDetails(run: RefreshRun, request: FreshRequest,
@@ -613,12 +627,15 @@ export class FreshDataService {
         const delay = observed.startupWindowPending ? observed.retryAfterMs ?? 25_000
           : Math.max(25_000, finalStartupPollDelay(observed.operation, current, request.requestedAt, this.now()));
         const message = observed.startupWindowPending
-          ? "The final startup receipt check is not due yet. Check the same request after the stated delay."
-          : "The dispatch is awaiting its workflow startup receipt. Check the same request after the stated delay; no new sync is needed.";
+          ? "The final startup receipt check is not due yet."
+          : "The dispatch is awaiting its workflow startup receipt.";
+        const nightGuidance = observed.startupWindowPending
+          ? " Check the same request after the stated delay."
+          : " Check the same request after the stated delay; no new sync is needed.";
         status.job_state = "unknown"; status.job_start_confirmed = null;
         status.current_job_source_checked = null; status.current_job_source_checked_at = null;
         status.polling_state = "continue"; status.next_action = "check_later";
-        return this.response(snapshot, message,
+        return this.response(snapshot, request.kind === "night" ? message + nightGuidance : message,
           { accepted, available: false, request_id: job.request_id, terminal: false, data_ready: false,
             should_continue_polling: true, poll_after_seconds: Math.ceil(delay / 1000), reason: "awaiting_startup_receipt",
             sync_status: status, dispatch_status: dispatchStatus(observed.operation, false) });
