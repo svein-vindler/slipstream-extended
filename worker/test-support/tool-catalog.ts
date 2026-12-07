@@ -5,6 +5,7 @@ export interface ToolContract {
   description?: string;
   inputSchema: Record<string, unknown>;
   outputSchema?: Record<string, unknown>;
+  _meta?: Record<string, unknown>;
   annotations?: { readOnlyHint?: boolean; openWorldHint?: boolean };
 }
 export interface CatalogMode { writes: boolean; refresh: boolean; tools: ToolContract[] }

@@ -12,7 +12,7 @@ import { detailClock, hrvReadingSchema, hrvSummarySchema, hrvTimeProvenanceField
 import { trainingHistorySchema } from "./training-history";
 import { refreshReportSchema } from "./refresh-report";
 import { latestActivityReportSchema } from "./latest-activity-report";
-import { freshResultSchema, freshnessSchema, requestIdSchema } from "./fresh-data";
+import { activityStatusCheckSchema, freshResultSchema, freshnessSchema, requestIdSchema } from "./fresh-data";
 import { syncStatusSchema, latencySchema, latestNightReportSchema, pipelineDiagnosticsSchema } from "./sync-status";
 
 const nullableNumber = z.number().finite().nullable();
@@ -553,7 +553,10 @@ export const outputSchemas = {
     activity_ready: z.boolean().nullable().optional(),
     activity_refresh: refreshReportSchema.optional(),
   }),
-  sync_latest_activity: freshResultSchema.extend({ latest_activity: latestActivityReportSchema.optional() }),
+  sync_latest_activity: freshResultSchema.extend({
+    latest_activity: latestActivityReportSchema.optional(),
+    next_status_check: activityStatusCheckSchema.optional(),
+  }),
   sync_latest_night: freshResultSchema,
   refresh_status: z.object({
     dispatch_status: dispatchStatusSchema.optional(),
@@ -575,6 +578,7 @@ export const outputSchemas = {
     activity_ready: z.boolean().nullable().optional(),
     activity_refresh: refreshReportSchema.optional(),
     latest_activity: latestActivityReportSchema.optional(),
+    next_status_check: activityStatusCheckSchema.optional(),
   }),
 } as const;
 

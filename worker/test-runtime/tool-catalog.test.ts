@@ -245,6 +245,61 @@ function beforeGarminSdkUpgrade(tool: ToolContract): ToolContract {
   return previous;
 }
 
+// Reconstruct only the reviewed activity continuation additions for the
+// historical catalog digests. Current snapshots pin the added fields.
+function beforeActivityContinuation(tool: ToolContract): ToolContract {
+  if (tool.name !== "sync_latest_activity" && tool.name !== "refresh_status") return tool;
+  const previous = structuredClone(tool);
+  delete (previous.outputSchema!.properties as Record<string, unknown>).next_status_check;
+  const meta = previous._meta!;
+  delete meta["openai/toolInvocation/invoking"];
+  delete meta["openai/toolInvocation/invoked"];
+  if (!Object.keys(meta).length) delete previous._meta;
+  // The explicit-inspection projection below already restores the older
+  // refresh_status description.
+  if (tool.name === "sync_latest_activity") {
+    previous.description = "Use only for an explicitly authorized fresh-data or Garmin sync request. Reads canonical private R2 first and checks completeness and the last successful source check before starting at most one bounded recent activity job. This can contact Garmin and update private R2. Pass expected_date for the Garmin-local workout day and activity_id to disambiguate multiple sessions. Without a date, a newly expected workout uses today's configured HEALTH_TIMEZONE day; during travel supply the explicit local date. Returns a coherent package for the same activity ID, including details, Coach Input and explicit user context. Older workouts and ambiguous dates are never presented as the requested new session. Compatible requests share a correlation/run ID. Use sync_status.data_state for readiness, report source_checked_at and missing_components, and treat null latency as unknown. Follow refresh_status with request_id only while should_continue_polling; stop when false and report missing components and retry guidance.";
+  }
+  return previous;
+}
+
+it("advertises same-turn activity continuation with neutral status labels", () => {
+  const labels = {
+    sync_latest_activity: ["Checking activity sync", "Activity sync status checked"],
+    refresh_status: ["Checking refresh status", "Refresh status checked"],
+  } as const;
+  for (const mode of modes.filter(item => item.refresh)) {
+    for (const [name, [invoking, invoked]] of Object.entries(labels)) {
+      const tool = requireTool(mode.tools, name);
+      expect(tool.description).toContain("same turn");
+      expect(tool.description).toContain("poll_after_seconds");
+      expect(tool.description).toContain("request_id");
+      expect(tool.description).toContain("sync_status.data_state is ready");
+      expect(tool._meta).toMatchObject({
+        "openai/toolInvocation/invoking": invoking,
+        "openai/toolInvocation/invoked": invoked,
+      });
+      expect(Math.max(invoking.length, invoked.length)).toBeLessThanOrEqual(64);
+      const schema = tool.outputSchema!;
+      const next = (schema.properties as Record<string, unknown>).next_status_check;
+      expect(schema.required ?? []).not.toContain("next_status_check");
+      expect(next).toMatchObject({ type: "object", additionalProperties: false,
+        required: ["tool", "request_id", "minimum_wait_seconds"],
+        properties: {
+          tool: { const: "refresh_status" },
+          request_id: { type: "string", format: "uuid" },
+          minimum_wait_seconds: { type: "integer", exclusiveMinimum: 0 },
+        },
+      });
+    }
+    for (const name of ["sync_latest_night", "refresh_today"]) {
+      const tool = requireTool(mode.tools, name);
+      expect(tool.outputSchema!.properties).not.toHaveProperty("next_status_check");
+      expect(tool._meta?.["openai/toolInvocation/invoked"]).toBeUndefined();
+    }
+  }
+});
+
 function beforeExplicitInspection(tool: ToolContract): ToolContract {
   if (tool.name === "add_activity_context") {
     // Only the reviewed side field/description are removed for OLD digests.
@@ -381,7 +436,7 @@ function beforeNightSignals(tool: ToolContract): ToolContract {
 }
 it.each([false, true])("preserves catalog bytes apart from reviewed SDK provenance and D4 metric leaves with writes=%s", async writes => {
   const tools = structuredClone(modes.find(mode => mode.writes === writes && mode.refresh)!.tools)
-    .filter(tool => !["night_signals", "night_signals_history", "night_context_history", "add_night_context", "night_baseline", "night_training_history"].includes(tool.name)).map(beforeNightSignals).map(beforeAllSportsContext).map(beforeGarminSdkUpgrade).map(beforeExplicitInspection);
+    .filter(tool => !["night_signals", "night_signals_history", "night_context_history", "add_night_context", "night_baseline", "night_training_history"].includes(tool.name)).map(beforeNightSignals).map(beforeAllSportsContext).map(beforeGarminSdkUpgrade).map(beforeActivityContinuation).map(beforeExplicitInspection);
   const schema = requireTool(tools, "strength_session").outputSchema as {
     properties: { session: { properties: { sets: { items: { properties: Record<string, unknown> } } } } };
   };
@@ -408,7 +463,7 @@ it.each([false, true])("preserves previous contracts apart from reviewed optiona
         .map(([name, item]) => [name, previousSchema(item)]))];
     }));
   }
-  const tools = modes.find(mode => mode.writes === writes && mode.refresh)!.tools.filter(tool => !["night_signals", "night_signals_history", "night_context_history", "add_night_context", "night_baseline", "night_training_history"].includes(tool.name)).map(beforeNightSignals).map(beforeAllSportsContext).map(beforeExplicitInspection)
+  const tools = modes.find(mode => mode.writes === writes && mode.refresh)!.tools.filter(tool => !["night_signals", "night_signals_history", "night_context_history", "add_night_context", "night_baseline", "night_training_history"].includes(tool.name)).map(beforeNightSignals).map(beforeAllSportsContext).map(beforeActivityContinuation).map(beforeExplicitInspection)
     .filter(tool => tool.name !== "training_history") // Worker 07's one additive read tool.
     .map(tool => {
       // Only these two reviewed detail outputs/descriptions change in Worker 06.

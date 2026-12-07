@@ -223,12 +223,96 @@ for (const protocol of ["2025-03-26", "2026-07-28"]) {
       });
       expect(counts).toMatchObject({ github_post: 1, github_get: outcome === "wrong_receipt" ? 0 : 1,
         r2_control_get: outcome === "completed" ? 5 : 3, r2_put: 0 });
+      expect(final).not.toHaveProperty("next_status_check");
       const afterFinal = { ...counts };
       await call("refresh_status", args, protocol);
       expect(counts).toMatchObject({ github_post: 1, github_get: afterFinal.github_get,
         r2_control_get: afterFinal.r2_control_get });
     });
 }
+
+it.each(["2025-03-26", "2026-07-28"])("continues the same pending activity to its verified canonical Coach package through %s", async protocol => {
+  startupOnAck = false;
+  provider = async (input, init) => {
+    if (init?.method === "POST") return Response.json({ workflow_run_id: 55 });
+    expect(String(input)).toMatch(/\/actions\/runs\/55$/);
+    expect(Date.now()).toBeGreaterThanOrEqual(NOW + 73_000);
+    return Response.json({ id: 55, status: "completed", conclusion: "success", event: "workflow_dispatch",
+      path: ".github/workflows/refresh.yml", repository: { full_name: "synthetic/slipstream" },
+      head_repository: { full_name: "synthetic/slipstream" }, head_branch: "main", head_sha: "a".repeat(40),
+      created_at: new Date(NOW).toISOString(), updated_at: new Date(NOW + 73_000).toISOString(),
+      html_url: "https://github.com/synthetic/slipstream/actions/runs/55" });
+  };
+  const initial = await call("sync_latest_activity", {
+    activity_id: "73", expected_date: DAY, new_activity_expected: false,
+  }, protocol);
+  const id = initial.request_id;
+  function continuation(result: typeof initial, seconds: number) {
+    expect(result).toMatchObject({ request_id: id, terminal: false, data_ready: false, should_continue_polling: true,
+      poll_after_seconds: seconds,
+      next_status_check: { tool: "refresh_status", request_id: id, minimum_wait_seconds: seconds },
+      dispatch_status: { duplicate_guard_held: true },
+    });
+    expect(result.message).toContain("same turn");
+    expect(result.message).toContain("refresh_status");
+    expect(result.next_status_check).not.toHaveProperty("terminal_inspection");
+    return { request_id: result.next_status_check.request_id };
+  }
+  const firstArgs = continuation(initial, 25);
+  vi.mocked(Date.now).mockReturnValue(NOW + initial.next_status_check.minimum_wait_seconds * 1000);
+  const second = await call("refresh_status", firstArgs, protocol);
+  const secondArgs = continuation(second, 65);
+  const beforeEarly = { ...counts };
+  vi.mocked(Date.now).mockReturnValue(NOW + 50_000);
+  const early = await call("refresh_status", secondArgs, protocol);
+  const finalArgs = continuation(early, 40);
+  expect(counts).toMatchObject({ github_post: 1, github_get: 0, r2_control_get: beforeEarly.r2_control_get });
+
+  vi.mocked(Date.now).mockReturnValue(NOW + 52_000);
+  await writeStartup(id, 55);
+  vi.mocked(Date.now).mockReturnValue(NOW + 69_000);
+  await repairSource02();
+  const prefix = "activities/2026/73";
+  const analysisKey = prefix + "/coach-input/v1/canonical/continuation.json";
+  await env.SLIPSTREAM_DATA.put(analysisKey, JSON.stringify({
+    schema_version: 1, activity_id: "73", activity: { date: DAY }, analysis_id: "synthetic-continuation",
+    profile: { profile_id: "synthetic-profile" }, source: { fit_sha256: "synthetic-fit-sha" }, user_context: null,
+  }));
+  const sourceKeys = ["activity.v1.json", "activity.endurance.v1.json", "activity.tcx"].map(name => prefix + "/" + name);
+  const objects = (await env.SLIPSTREAM_DATA.list({ prefix: prefix + "/" })).objects;
+  await env.SLIPSTREAM_DATA.put(prefix + "/coach-input/v1/latest-ready.json", JSON.stringify({
+    schema_version: 1, analysis_key: analysisKey, profile_id: "synthetic-profile", context_id: null,
+    source_revisions: Object.fromEntries(objects.filter(object => sourceKeys.includes(object.key))
+      .map(object => [object.key, object.etag])),
+  }));
+  const check = {
+    scope: `activity/${DAY}/73/known`, checked_at: new Date(Date.now()).toISOString(), source_checked: true,
+    status: "ready", activity_id: "garmin-73",
+  };
+  await env.SLIPSTREAM_DATA.put(`refresh/checks/v1/${check.scope}.json`, JSON.stringify(check));
+  await env.SLIPSTREAM_DATA.put("refresh/reports/55.json", JSON.stringify({
+    schema_version: 1, kind: "latest-activity", ...check, activity_date: DAY,
+    activity_started_at_utc: DAY + "T10:00:00Z", activity_started_at_garmin_local: DAY + "T12:00:00",
+    expected_date: DAY, already_in_slipstream: false, activity_name: null,
+    summary_updated: true, files_ready: true, file_status: "ready", coach_status: "ready",
+  }));
+
+  vi.mocked(Date.now).mockReturnValue(NOW + 50_000 + early.next_status_check.minimum_wait_seconds * 1000);
+  const ready = await call("refresh_status", finalArgs, protocol);
+  expect(ready).toMatchObject({ request_id: id, terminal: true, data_ready: true, should_continue_polling: false,
+    sync_status: { data_state: "ready", current_job_source_checked: true, missing_components: [] },
+    dispatch_status: { duplicate_guard_held: false },
+    freshness: { package: { activity_id: "garmin-73", coach_status: "ready",
+      coach_input: { analysis_id: "synthetic-continuation" } } },
+  });
+  expect(ready).not.toHaveProperty("next_status_check");
+  expect(counts).toMatchObject({ github_post: 1, github_get: 1, r2_control_get: 5, r2_put: 0 });
+
+  const unknown = await call("refresh_status", { request_id: crypto.randomUUID() }, protocol);
+  expect(unknown).toMatchObject({ available: false, terminal: true, data_ready: false, should_continue_polling: false,
+    sync_status: { kind: "unknown" } });
+  expect(unknown).not.toHaveProperty("next_status_check");
+});
 
 for (const kind of ["night", "activity"] as const) {
 it.each(["2025-03-26", "2026-07-28"])(`keeps a newly acknowledged targeted job pollable while its ${kind} startup receipt is delayed through %s`, async protocol => {
@@ -243,6 +327,7 @@ it.each(["2025-03-26", "2026-07-28"])(`keeps a newly acknowledged targeted job p
   expect(pending).toMatchObject({ accepted: true, terminal: false, data_ready: false,
     should_continue_polling: true, dispatch_status: { state: "candidate", duplicate_guard_held: true },
     sync_status: { job_start_confirmed: null, current_job_source_checked: null } });
+  if (kind === "night") expect(pending).not.toHaveProperty("next_status_check");
   expect(counts.github_post).toBe(1);
   expect(counts.github_get).toBe(0);
   expect(await coordinator.freshJob(pending.request_id)).toMatchObject({ state: "active", polls: 1 });
@@ -561,6 +646,7 @@ for (const protocol of ["2025-03-26", "2026-07-28"]) {
       html_url: "https://github.com/synthetic/slipstream/actions/runs/55" }] });
     const result = await call("refresh_today", {}, protocol);
     expect(result).toMatchObject({ accepted: false, reason: "already_running", data_ready: false });
+    expect(result).not.toHaveProperty("next_status_check");
     expect(counts.github_get).toBe(1); expect(counts.github_post).toBe(0);
     task.meta.envelope = { counts: structuredClone(counts), result };
   });
@@ -572,6 +658,7 @@ for (const protocol of ["2025-03-26", "2026-07-28"]) {
           : fault === "json" ? new Response("SYNTHETIC_PROVIDER_TEXT")
             : new Response(new ReadableStream({ start(controller) { controller.error(new Error("SYNTHETIC_PROVIDER_TEXT")); } }));
         const result = await call(name, {}, protocol, true);
+        expect(result).not.toHaveProperty("next_status_check");
         expect(result.sync_status).toMatchObject({ job_state: name === "refresh_today" ? "not_started" : "unknown",
           data_state: "unknown", user_action_required: false, next_action: "retry_later" });
         expect(counts.github_get).toBe(1); expect(counts.github_post).toBe(0);
@@ -680,6 +767,7 @@ for (const protocol of ["2025-03-26", "2026-07-28"]) {
     const result = await call("sync_latest_activity", { activity_id: "73", expected_date: DAY, new_activity_expected: false }, protocol);
     expect(result).toMatchObject({ terminal: true, data_ready: false,
       dispatch_status: { state: "verified_terminal" }, sync_status: { kind: "activity", current_job_source_checked: true } });
+    expect(result).not.toHaveProperty("next_status_check");
     expect((await coordinator.dispatchForRun(55))!.verified_binding!.coverage).toMatchObject({ mode: "activity",
       scope: `activity/${DAY}/73/known`, date: DAY, activity_id: "73", new_expected: false });
   });

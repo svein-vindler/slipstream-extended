@@ -3,7 +3,7 @@
 exports[`preserves the complete tool contracts with writes=false 1`] = `
 {
   "count": 29,
-  "hash": "7e7cff2f0bb6f050a70da4c22406e01dd085d554dd577331499dab53ae372212",
+  "hash": "e7da178dd578bc0fc957c875a3eb3ff9ae4eb52cd8e2a77b450cdd28290b2e8f",
   "writes": false,
 }
 `;
@@ -11,7 +11,7 @@ exports[`preserves the complete tool contracts with writes=false 1`] = `
 exports[`preserves the complete tool contracts with writes=true 1`] = `
 {
   "count": 32,
-  "hash": "6f45ec29a41aa9c4b4738f9be86d97b49b60e989225aa1a089b1d498d86ecf0c",
+  "hash": "14ba00758d3bd32efe50b354c513d2b1911b1ab97aea50b75333068fee3f1a5d",
   "writes": true,
 }
 `;
