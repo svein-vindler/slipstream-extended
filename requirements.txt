@@ -4,13 +4,13 @@
 #
 #    pip-compile --generate-hashes --index-url=https://pypi.org/simple --newline=LF --no-emit-index-url --no-strip-extras --output-file=requirements.txt --pip-args='--retries 0 --timeout 20 --keyring-provider disabled' requirements.in
 #
-boto3==1.44.13 \
-    --hash=sha256:879de3341ade5abc796bb5835130882f97a041f24f2bc4ee9bc1febd57cb2552 \
-    --hash=sha256:c3080e768d338da01228bdb937708a856a1f01d1a31d2ceaf5286a8f647e0624
+boto3==1.44.19 \
+    --hash=sha256:34e1d0fd923c25435c95131e9c2da4bef1c937d2fe2655d59f200601ab53f3fd \
+    --hash=sha256:44a0df026f03730a3b075c0aa21262d2d8361d1457d6d9c86a038548f7e4b537
     # via -r requirements.in
-botocore==1.44.16 \
-    --hash=sha256:a3a74e509c939c9ccb4f9f21ac6492aece27700b41ff8eff7c82f49f9f7cff11 \
-    --hash=sha256:ce4214fde5f76d3a154284cd9476c31cbaf36d744215bfde31b2b0a5fbcce385
+botocore==1.44.22 \
+    --hash=sha256:4a453149555deadb4a75ec8f40147f89b1e71c5d8260a66a7f8fd0f81a7fa7b2 \
+    --hash=sha256:fa327eefd8859c23fd0c0bc9868044f7ae60c180044c88fca077f54d37679d54
     # via
     #   boto3
     #   s3transfer
@@ -320,9 +320,9 @@ curl-cffi==0.16.3 \
     --hash=sha256:f3b63da797912bc82911e34dfe449725514e4281527fb516931fc457087cfb44 \
     --hash=sha256:fe87b66e324ed7318166698e02169f3208dbda32b872a27d2bc61a9c19b335eb
     # via garminconnect
-garmin-fit-sdk==21.222.0 \
-    --hash=sha256:377d422e00051348102bd3c3600685d7ea1b8f4a8ce0daf52e68e6531db2c5a4 \
-    --hash=sha256:759ee182ce966b397acc7043b8c472865f236c98b4d73640a000530f506c61b6
+garmin-fit-sdk==21.223.0 \
+    --hash=sha256:0470c2a3b48e8863a5fdfae0799b61b5ee56c2aacfaf998390b952cadd766f40 \
+    --hash=sha256:b954fe9fd535aeed13097e0a6e1a719caadd8d897fd4b175e4f84b45869f9c71
     # via -r requirements.in
 garminconnect==0.3.20 \
     --hash=sha256:1e156f4242bc4214d5d86788503b2d5ebd92a14698dbd3906f765f06eaac551c \
