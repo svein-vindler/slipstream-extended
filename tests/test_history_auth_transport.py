@@ -1,4 +1,4 @@
-"""Real SDK0.3.20 login; only physical HTTP, clock and durable storage synthesized."""
+"""Real pinned SDK login; only physical HTTP, clock and durable storage synthesized."""
 
 import base64
 import io
@@ -342,15 +342,17 @@ def test_real_sdk_later_proactive_auth_is_logged_as_auth_not_fitness(fixture):
         reader.close()
 
 
-def test_real_sdk_fitness_denial_never_refreshes_or_replays(fixture):
+@pytest.mark.parametrize("status,category", [(401, "denied"), (412, "failed")])
+def test_real_sdk_fitness_denial_never_refreshes_or_replays(fixture, status, category):
     reader, sends, _, _, state = fixture
     reader.chosen = ProviderSelection("legacy", "synthetic", '{"di_token":"synthetic"}')
-    state.fitness_status = 401
+    state.fitness_status = status
     try:
         with pytest.raises(Stop) as problem:
             reader.read("hr")
-        assert problem.value.category == "denied"
+        assert problem.value.category == category
         assert [method for method, _, _ in sends] == ["GET", "GET", "GET"]
+        assert all(item.closed for item in state.responses)
     finally:
         reader.close()
 

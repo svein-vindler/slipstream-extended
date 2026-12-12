@@ -69,7 +69,7 @@ def guarded(monkeypatch, response, *, auth="DI", domain="garmin.com"):
 
 
 @pytest.mark.parametrize("auth", ["DI", "JWT_WEB"])
-@pytest.mark.parametrize("status", [200, 401, 403, 404, 429, 500])
+@pytest.mark.parametrize("status", [200, 401, 403, 404, 412, 429, 500])
 def test_one_fitness_zero_auth_no_token_mutation_close_before_parse(monkeypatch, auth, status, caplog):
     response = Response(b"[ ]" if status == 200 else b"private-error-secret" * 50000, status)
     reader, sdk, calls = guarded(monkeypatch, response, auth=auth)

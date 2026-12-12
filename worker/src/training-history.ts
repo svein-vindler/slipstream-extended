@@ -28,7 +28,7 @@ const observation = z.object({ calendar_date: dayString, observation_local: loca
   input_context: z.literal("AFTER_WAKEUP_RESET").nullable(), readiness: metric, recovery: metric });
 const slotStatus = z.enum(["available", "ambiguous", "no_observation"]);
 const selectionStatus = z.enum(["available", "ambiguous", "no_observation", "selected_device_unavailable", "unknown"]);
-export const trainingSdkVersion = z.enum(["0.3.17", "0.3.20", "mixed"]);
+export const trainingSdkVersion = z.enum(["0.3.17", "0.3.20", "0.3.22", "mixed"]);
 
 export const trainingDaySchema = z.object({ schema_version: z.literal(1), kind: z.literal("training-day"),
   normalizer_revision: z.literal(1), source: z.literal("garmin-connect"), sdk_version: trainingSdkVersion,

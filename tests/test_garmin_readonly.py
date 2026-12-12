@@ -305,6 +305,20 @@ def test_allowed_read_can_renew_auth_but_rejected_write_cannot(guarded, monkeypa
     assert refreshed == [True] and len(calls) == 1
 
 
+def test_new_sdk_patch_and_consent_operations_remain_hidden_and_blocked(guarded, monkeypatch):
+    client, sdk, calls = guarded
+    refreshed = []
+    sdk.client.di_token = "synthetic-not-a-real-token"
+    monkeypatch.setattr(sdk.client, "_token_expires_soon", lambda: True)
+    monkeypatch.setattr(sdk.client, "_refresh_session", lambda: refreshed.append(True))
+    for operation in ("update_user_settings", "grant_upload_consent", "has_upload_consent"):
+        with pytest.raises(AttributeError):
+            getattr(client, operation)
+    with pytest.raises(GarminReadOnlyViolation):
+        sdk.client.patch("connectapi", "/userprofile-service/userprofile/user-settings", json={})
+    assert not calls and not refreshed
+
+
 def test_policy_cannot_be_disabled_by_write_configuration(monkeypatch, guarded):
     monkeypatch.setenv("MCP_WRITES_ENABLED", "true")
     monkeypatch.setenv("GARMIN_WRITES_ENABLED", "true")

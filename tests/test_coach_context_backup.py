@@ -98,9 +98,9 @@ def mutate_analysis(objects, changes):
     return result
 
 
-def test_authenticated_backup_accepts_explicit_mixed_sdk_contract(tmp_path):
-    # Invented mixed-provenance contract; genuine historical fixtures stay unchanged.
-    objects = mutate_analysis(context_objects(), [(('training_day', 'sdk_version'), 'mixed')])
+@pytest.mark.parametrize("sdk_version", ["0.3.17", "0.3.20", "0.3.22", "mixed"])
+def test_authenticated_backup_accepts_reviewed_sdk_provenance(tmp_path, sdk_version):
+    objects = mutate_analysis(context_objects(), [(('training_day', 'sdk_version'), sdk_version)])
     assert backup.verify_backup(_write_document(tmp_path, document(objects)), PASSWORD).objects == objects
 
 

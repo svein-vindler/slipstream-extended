@@ -11,6 +11,7 @@ from importlib.metadata import version
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
+from .garmin_sdk import CURRENT_SDK_VERSION
 from .history_canonical import prepare
 from .history_state import Stop, digest, write
 from .sources.provider_config import selection
@@ -108,7 +109,7 @@ class HistorySource:
         return session
 
     def _install_auth(self, client):
-        # SDK0.3.20 uses a separate CFFI (or requests) POST, outside its sessions.
+        # The reviewed SDK uses a separate CFFI (or requests) POST, outside its sessions.
         # Route it through the same physical guard before the SDK can see it.
         import requests
 
@@ -472,7 +473,7 @@ class HistorySource:
         else:
             from .sources.garmin import _history_login
 
-            if version("garminconnect") != "0.3.20":
+            if version("garminconnect") != CURRENT_SDK_VERSION:
                 raise Stop("sdk_version")
             self.client = _history_login(self.chosen, self._install, self._install_auth)
 

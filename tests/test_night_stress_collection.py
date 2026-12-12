@@ -114,7 +114,7 @@ def test_ordinary_refresh_retains_stress_for_only_two_latest_source_dates(monkey
     assert result["health_diagnostics"]["sdk_calls"] == 63
     assert result["provider_diagnostics"]["garmin_api_calls"] == 66
 
-@pytest.mark.parametrize("status", [401, 403, 429, 500])
+@pytest.mark.parametrize("status", [401, 403, 412, 429, 500])
 def test_stress_errors_do_not_refresh_auth_retry_or_consume_error_body(monkeypatch, status):
     response = StressResponse(b"private-error" * 100000, status=status)
     reader, sdk, calls = guarded(monkeypatch, response)
