@@ -324,9 +324,9 @@ garmin-fit-sdk==21.223.0 \
     --hash=sha256:0470c2a3b48e8863a5fdfae0799b61b5ee56c2aacfaf998390b952cadd766f40 \
     --hash=sha256:b954fe9fd535aeed13097e0a6e1a719caadd8d897fd4b175e4f84b45869f9c71
     # via -r requirements.in
-garminconnect==0.3.20 \
-    --hash=sha256:1e156f4242bc4214d5d86788503b2d5ebd92a14698dbd3906f765f06eaac551c \
-    --hash=sha256:d56a1720dff5f4d64be5f105d082bb6b546480a1920f901f1523c19aa76791fc
+garminconnect==0.3.22 \
+    --hash=sha256:27139088246cf332cd231ebc59325c494ae013feb4af50954140a0491e76c956 \
+    --hash=sha256:6c636e69897c276950ce442086470cac142b790dc53171be5e740595ee67bb0d
     # via -r requirements.in
 idna==3.20 \
     --hash=sha256:a7db850025b95ded1eae8a46181a1a6c56c92c96f0e2b005d9ff8dc0210cab44 \
@@ -358,12 +358,6 @@ six==1.17.0 \
     --hash=sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274 \
     --hash=sha256:ff70335d468e7eb6ec65b95b99d3a2836546063f63acc5171de367e834932a81
     # via python-dateutil
-tzdata==2026.6 ; sys_platform == "win32" \
-    --hash=sha256:0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec \
-    --hash=sha256:85d2cd9c09f81f0bb29db27759fc83af4f1e620efb814f8c5bf8b4cc4feece6d
-    # via
-    #   -r requirements.in
-    #   garminconnect
 ua-generator==2.1.6 \
     --hash=sha256:532b8769f3dbb914b5ace2846a47cdfa2b3a2d17a9c82cfef53d19280045b18e \
     --hash=sha256:877285e6adab3d6b0f9b295d954d121fc21a0305be8526038218e8f08be76df6
