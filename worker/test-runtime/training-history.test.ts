@@ -79,7 +79,7 @@ it("reads Python canonical bytes through authenticated read-only MCP with no pri
   expect(latest(output.days[0]).readiness.value).toBe(80);
   expect(latest(output.days[0]).recovery).toMatchObject({ value: 60, status: "conflicting", effective_remaining_minutes: null });
   expect(output.metric_units).toEqual({ readiness: "score_1_100", recovery: "minutes" });
-  expect(output.source).toEqual({ name: "garmin-connect", sdk_version: "0.3.20", normalizer_revision: 1 });
+  expect(output.source).toEqual({ name: "garmin-connect", sdk_version: "0.3.22", normalizer_revision: 1 });
   expect(output.days[0].observations).toHaveLength(1); expect(output.days[0].clocks).toHaveLength(1);
   expect(output.days[0].candidates[0].latest_observation).toBe(output.days[0].candidates[0].morning_observation);
   expect(JSON.stringify(output)).not.toMatch(/device_id|900000|123456|userProfile|feedbackLong|private|\.json/);
@@ -92,7 +92,7 @@ it("preserves genuine legacy and current SDK provenance in the same bounded hist
   await env.SLIPSTREAM_DATA.put(trainingDayKey("2026-10-09"), currentBytes);
   const output = (await call({ start_date: "2026-10-08", end_date: "2026-10-09" })).result.structuredContent;
   expect(output.source.sdk_version).toBe("mixed");
-  expect(output.days.map((day: HistoryDay) => day.provenance!.sdk_version)).toEqual(["0.3.17", "0.3.20"]);
+  expect(output.days.map((day: HistoryDay) => day.provenance!.sdk_version)).toEqual(["0.3.17", "0.3.22"]);
   expect(latest(output.days[0]).recovery.value).toBe(0);
   expect(latest(output.days[1]).readiness.value).toBe(80);
   expect(trainingHistorySchema.parse(output)).toEqual(output);
@@ -141,7 +141,7 @@ it.each([
     expect(result.isError).not.toBe(true);
     expect(trainingHistorySchema.parse(output)).toEqual(output);
     expect(output.metric_units).toEqual({ readiness: "score_1_100", recovery: "minutes" });
-    expect(output.source).toEqual({ name: "garmin-connect", sdk_version: "0.3.20", normalizer_revision: 1 });
+    expect(output.source).toEqual({ name: "garmin-connect", sdk_version: "0.3.22", normalizer_revision: 1 });
     expect(day.support).toBe("unknown"); expect(day.selection_status).toBe("available");
     expect(day.provenance.last_attempt.status).toBe(attempt);
     expect(day.status).toBe(attempt === "no_observation" ? "partial" : attempt);

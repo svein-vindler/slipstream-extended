@@ -94,7 +94,7 @@ def make_day(rows=None, checked=CHECK, previous=None, config=None):
 
 def test_new_collection_records_the_reviewed_sdk_without_changing_measurements():
     day = decode_day(encode_day(make_day()), DAY)
-    assert day["sdk_version"] == "0.3.20"
+    assert day["sdk_version"] == "0.3.22"
     assert day["devices"][0]["latest"]["readiness"]["value"] == 80
     assert day["devices"][0]["latest"]["recovery"]["value"] == 0
 
@@ -124,7 +124,7 @@ def test_legacy_retention_and_new_collection_do_not_relabel_each_other():
     assert observation["recovery"]["retained_previous"] is True
     assert observation["recovery"]["source_checked_at"] == CHECK
     replaced = make_day([{**row, "recoveryTime": 30}], previous=previous)
-    assert replaced["sdk_version"] == "0.3.20"
+    assert replaced["sdk_version"] == "0.3.22"
     assert encode_day(previous) == original
     assert (Path(__file__).parent / "fixtures/training_day_sdk0317.json").read_bytes() == raw
 

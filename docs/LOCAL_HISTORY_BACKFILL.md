@@ -62,7 +62,7 @@ explicit bounded `collect` or `resume` command. Ready and published targets in
 this job are skipped without a new source call.
 
 The dated legacy port guards both SDK sessions and the SDK's separate DI token
-refresh POST before login, including when SDK 0.3.20 uses CFFI. Only the fixed
+refresh POST before login, including when the pinned SDK uses CFFI. Only the fixed
 DI refresh endpoint and refresh-token form are admitted. Authentication shares
 the date's HTTP/body/deadline/pacing limits, streams its bounded response before
 SDK parsing and cannot follow redirects. The first HTTP refusal, unverified
@@ -78,7 +78,7 @@ URLs and provider exception text are never written to these journals. A missing
 HTTP status remains unknown; it is not evidence of401 or429. Older journals
 cannot reconstruct auth traffic that their transport did not observe.
 
-For older Connect charts, legacy SDK 0.3.20 has a separate explicitly authorized,
+For older Connect charts, the pinned legacy SDK has a separate explicitly authorized,
 **date-bound archive request**. Enable it only when you intend to consume Garmin
 chart reload capacity:
 

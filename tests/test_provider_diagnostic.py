@@ -82,6 +82,8 @@ def install_wire(monkeypatch, *, api_status=401, auth_status=200):
             if isinstance(api_status, BaseException):
                 raise api_status
             status = api_status.pop(0) if isinstance(api_status, list) else api_status
+            if status == 412:
+                return response(status, {"reasonCode": 1, "message": "PRIVATE_SENTINEL"})
             return response(status, {"displayName": "synthetic", "profileId": 7})
         return response(200, {"userData": {"measurementSystem": "metric"}})
 
@@ -120,6 +122,7 @@ def test_real_sdk_diagnostic_stops_at_first_identity_denial_before_auth_replay(m
         (403, "garmin_access_rejected"),
         (429, "garmin_rate_limited"),
         (503, "garmin_connection_failed"),
+        (412, "garmin_connection_failed"),
         (302, "garmin_connection_failed"),
         (requests.ReadTimeout("PRIVATE_SENTINEL"), "garmin_connection_failed"),
     ],
@@ -165,6 +168,19 @@ def test_ordinary_real_sdk_login_still_refreshes_after_identity401(monkeypatch):
     result = _login(env=environment())
     assert result.account_identity == "synthetic"
     assert [method for method, _, _ in sends] == ["GET", "POST", "GET", "GET"]
+
+
+def test_ordinary_cached_token_rejection_cannot_start_password_login(monkeypatch):
+    from garminconnect import GarminConnectAuthenticationError
+
+    from pipeline.sources.garmin import _login
+
+    sends = install_wire(monkeypatch, api_status=403)
+    with pytest.raises(GarminConnectAuthenticationError):
+        _login(env=environment())
+    assert [(method, url.rsplit("/", 1)[-1]) for method, url, _ in sends] == [
+        ("GET", "socialProfile")
+    ]
 
 
 def test_real_sdk_diagnostic_does_not_persist_refreshed_credentials(monkeypatch):

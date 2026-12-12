@@ -365,7 +365,7 @@ intentionally single-tenant. Ordinary ingestion and MCP are read-only with
 respect to Garmin fitness data; the optional local dated chart-reload command
 has its own explicit operator authorization and narrow guard.
 
-The reviewed Garmin client is pinned to `garminconnect` 0.3.20. This is a
+The reviewed Garmin client is pinned to `garminconnect` 0.3.22. This is a
 compatibility update, not an expansion of exposed Garmin methods, collection or
 permissions. See [SDK compatibility and safe upgrade order](docs/GARMIN_SDK_COMPATIBILITY.md).
 

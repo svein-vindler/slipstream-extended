@@ -169,7 +169,7 @@ class _ProviderLogProjection(logging.Filter):
 
 @contextmanager
 def _private_provider_logs():
-    # Scope the reviewed 0.3.20 SDK loggers to this CLI invocation. Leave
+    # Scope the reviewed Garmin SDK loggers to this CLI invocation. Leave
     # levels/handlers/propagation and all unrelated loggers untouched.
     loggers = [logging.getLogger(name) for name in (
         "garminconnect", "garminconnect.client", "garminconnect.api._common",

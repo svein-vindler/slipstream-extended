@@ -188,7 +188,7 @@ Personal original archives keep byte-integrity evidence separate from activity a
 
 The ordinary Garmin facade and MCP remain strict GET-only. The separate local
 `pipeline.history_backfill collect --archive-reload` operator command creates a
-fresh SDK 0.3.20 connection with a narrow physical HTTP guard: its only fitness
+fresh SDK 0.3.22 connection with a narrow physical HTTP guard: its only fitness
 POST is the fixed chart-reload route for the one currently admitted plan date.
 No arbitrary method, URL, device ID or request body is accepted for that route,
 and it is never exposed through the general facade or an MCP tool. Authentication

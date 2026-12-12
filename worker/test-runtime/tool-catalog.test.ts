@@ -216,7 +216,7 @@ it("GCT catalog: exposes activity-scoped side input and Coach 1.5/1.6/1.7/1.8 in
 function beforeGarminSdkUpgrade(tool: ToolContract): ToolContract {
   if (tool.name !== "training_history" && tool.name !== "coach_input") return tool;
   const previous = structuredClone(tool);
-  const reviewedSdk = { type: "string", enum: ["0.3.17", "0.3.20", "mixed"] };
+  const reviewedSdk = { type: "string", enum: ["0.3.17", "0.3.20", "0.3.22", "mixed"] };
   if (tool.name === "training_history") {
     const properties = previous.outputSchema!.properties as {
       source: { properties: Record<string, unknown> };
