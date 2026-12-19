@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -33,6 +34,7 @@ class _SameRunStore:
 
 def refresh_current_night(store, wake_date, *, now=None, folder=None):
     """Compute all ten before publication; at most two ordinary eight-row passes."""
+    from .history_publish import StorageGuard, _cleanup
     from .latest_night import _checked_heart_rate
     from .native_night import NativeNightReader
     from .night_followup import _stored_current_night
@@ -64,6 +66,17 @@ def refresh_current_night(store, wake_date, *, now=None, folder=None):
 
     root = Path(folder) if folder is not None else Path(tempfile.mkdtemp(prefix="fresh-night-references-"))
     root.mkdir(parents=True, exist_ok=True)
+    if not store.write_budget_initialized:
+        # The ordinary run owns this inventory. Publication retains its own
+        # tighter response budget for the product and source-prefix requests.
+        inventory = root / "bucket-inventory"
+        inventory.mkdir()
+        guard = StorageGuard(store, set(), inventory, bucket_inventory=True)
+        try:
+            if not store.can_write_group(attempts=0, byte_count=0):
+                raise Stop("fresh_night_bucket_capacity")
+        finally:
+            _cleanup(guard.close, primary=sys.exception() is not None)
     target = _target(store)
     from .morning_source_cache import MorningSourceCache
     cache = MorningSourceCache(store, target, str(calendar), wake_date, root)

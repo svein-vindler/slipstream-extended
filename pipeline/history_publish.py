@@ -56,7 +56,16 @@ def _inventory_projection(body):
 
 class StorageGuard:
     def __init__(self, store, keys, folder, execution_context=None, *, bulk_account=None,
-                 deadline_account=None):
+                 deadline_account=None, bucket_inventory=False):
+        self.phase_limits = {"get": 400, "list": 100, "put": 100}
+        self.raw_response_limit = 16 * 1048576
+        self.decoded_response_limit = 32 * 1048576
+        if bucket_inventory:
+            if keys or any(value is not None for value in (execution_context, bulk_account, deadline_account)):
+                raise Stop("storage_bucket_inventory_binding")
+            self.phase_limits = {"get": 0, "list": 100, "put": 0}
+            # Charge a maximum of one bounded LIST response per inventory page.
+            self.raw_response_limit = self.decoded_response_limit = self.phase_limits["list"] * 1048576
         self.bulk_account = bulk_account
         self.deadline_account = bulk_account if bulk_account is not None else deadline_account
         if deadline_account is not None:
@@ -149,7 +158,7 @@ class StorageGuard:
                     self.raw_bytes += len(part)
                     if (
                         len(body) > cap
-                        or self.raw_bytes > 16777216
+                        or self.raw_bytes > self.raw_response_limit
                         or time.monotonic() - started > 30
                         or time.monotonic() - self.started > 900
                     ):
@@ -175,7 +184,7 @@ class StorageGuard:
                 else:
                     raise Stop("storage_encoding")
                 self.decoded_bytes += len(decoded)
-                if self.decoded_bytes > 33554432:
+                if self.decoded_bytes > self.decoded_response_limit:
                     raise Stop("storage_decoded_total_bound")
 
                 class Raw:
@@ -261,7 +270,7 @@ class StorageGuard:
         ):
             self.failed = True
             raise Stop("storage_execution_budget")
-        if self.counts[kind] >= {"get": 400, "list": 100, "put": 100}[kind]:
+        if self.counts[kind] >= self.phase_limits[kind]:
             self.failed = True
             raise Stop("storage_budget")
         if kind == "put":
