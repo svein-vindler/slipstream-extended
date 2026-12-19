@@ -1,11 +1,13 @@
 """Normal SDK construction, existing queue, and physical pre-send byte bounds."""
 import json
+import re
 import socket
 from datetime import UTC, date, datetime, timedelta
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
-from history_storage_fixture import ACCOUNT, BUCKET
+from botocore.awsrequest import AWSResponse
+from history_storage_fixture import ACCOUNT, BUCKET, Raw
 from test_fresh_night_bulk_followup import qualify
 from test_recent_night_production import NightServer, clock
 
@@ -55,6 +57,74 @@ def normal_store(monkeypatch, server):
     store = R2Store()
     store.client._endpoint.http_session.send = server.send
     return store
+
+
+def test_stored_night_publishes_with_large_cold_bucket_inventory(tmp_path, monkeypatch):
+    day = "2026-09-30"
+    clock(monkeypatch, day)
+    now = datetime(2026, 9, 30, 7, tzinfo=UTC)
+    server = NormalServer()
+    writer = normal_store(monkeypatch, server)
+    try:
+        garmin = qualify(writer, day, now)
+    finally:
+        writer.client.close()
+    source_calls = list(garmin.calls)
+    # A legal, paginated whole-bucket inventory crosses a publication batch's
+    # aggregate transport bound even though all reference source prefixes fit.
+    server.objects.update({
+        f"synthetic/archive/{index:05d}/{'x' * 310}": (b"x", '"synthetic"')
+        for index in range(45_000)
+    })
+    server.calls.clear()
+    store = normal_store(monkeypatch, server)
+    try:
+        result = refresh_current_night(store, day, now=now, folder=tmp_path / "fresh")
+        assert result["producer_publication_complete"] is True
+        assert result["products_written"] == 10
+        assert garmin.calls == source_calls
+        pages = [query for method, prefix, query in server.calls
+                 if method == "GET" and not prefix and query.get("list-type") == ["2"]]
+        assert len(pages) == 46
+        assert sum("continuation-token" not in query for query in pages) == 1
+        account = json.loads((tmp_path / "fresh/workset/account/ACCOUNT.json").read_bytes())
+        assert account["carried"]["ordinary_before"]["list_pages"] >= len(pages)
+    finally:
+        store.client.close()
+
+
+def test_stored_night_rejects_inconsistent_bucket_inventory_before_writes(tmp_path, monkeypatch):
+    day = "2026-09-30"
+    clock(monkeypatch, day)
+    now = datetime(2026, 9, 30, 7, tzinfo=UTC)
+    server = NormalServer()
+    writer = normal_store(monkeypatch, server)
+    try:
+        qualify(writer, day, now)
+    finally:
+        writer.client.close()
+    server.puts.clear()
+    store = normal_store(monkeypatch, server)
+
+    def wrong_count(request):
+        response = server.send(request)
+        query = parse_qs(urlsplit(request.url).query)
+        if query.get("list-type") == ["2"] and not query.get("prefix"):
+            try:
+                body = re.sub(rb"<KeyCount>\d+</KeyCount>", b"<KeyCount>0</KeyCount>", response.raw.read(), count=1)
+            finally:
+                response.raw.close()
+            return AWSResponse(response.url, response.status_code, {"content-length": str(len(body))}, Raw(body))
+        return response
+
+    store.client._endpoint.http_session.send = wrong_count
+    try:
+        with pytest.raises(Stop, match="storage_list_unverified"):
+            refresh_current_night(store, day, now=now, folder=tmp_path / "fresh")
+        assert not store.write_budget_initialized
+        assert server.puts == []
+    finally:
+        store.client.close()
 
 
 def test_normal_constructor_fresh_with_prior_writes_and_existing_queue(tmp_path, monkeypatch):
