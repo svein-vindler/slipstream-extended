@@ -13,7 +13,7 @@ _EVENTS = frozenset({
     "hrv_backfill", "coach_backfill", "activity_backfill_scheduler", "activity_backfill",
     "summary_export_manifest", "summary_restore", "fetch", "health_history_index",
     "health_index_reconcile", "recent_health", "recent_body", "refresh_summaries",
-    "refresh-diagnostics", "refresh-diagnostics-publication",
+    "refresh-diagnostics", "refresh-diagnostics-publication", "night_running_refresh",
 })
 _COUNTS = (
     "schema_version", "new_activity_count", "checked_activity_count", "remaining_candidate_count",
@@ -38,7 +38,7 @@ _STATUSES = frozenset({
 _STAGES = frozenset({
     "restore_summaries", "latest_activity", "latest_night", "activity_baseline", "historical_health",
     "export_summaries", "refresh_summaries", "recent_health", "recent_body", "manual_activity",
-    "training_context", "health_indexes", "night_reference_corrections",
+    "training_context", "health_indexes", "night_reference_corrections", "night_running_activities",
 })
 _STREAMS = ("sleep", "hrv", "body-composition", "body_composition", "activities", "health")
 

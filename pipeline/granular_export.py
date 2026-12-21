@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import sys
 from datetime import date, timedelta
+from functools import partial
+from gzip import BadGzipFile
 from pathlib import Path
 from typing import Any
+from zlib import error as ZlibError
 
 from .granular import (
     activity_prefix,
@@ -31,6 +34,10 @@ from .sources.garmin import _login
 MAX_HRV_DAYS_PER_RUN = 60
 MAX_ACTIVITY_LOOKBACK_DAYS = 3660
 MAX_ACTIVITY_SAMPLE_PER_RUN = 50
+
+
+class InvalidActivityArtifact(ValueError):
+    """A fresh Garmin artifact failed decoding before create-only publication."""
 
 
 def validate_granular_request(
@@ -63,6 +70,7 @@ def _write_or_upload(
     store,
     *,
     encoding: str | None = None,
+    create_only: bool = False,
 ):
     target = output / key
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -71,6 +79,10 @@ def _write_or_upload(
         if key.startswith("health/hrv/"):
             from .night_baseline_refresh import publish_source
             publish_source(store, key, data, content_type, encoding=encoding)
+        elif create_only:
+            receipt = store.create_with_receipt(key, data, content_type, encoding=encoding)
+            if not receipt.accepted or not receipt.revision:
+                raise RuntimeError("Activity artifact creation could not be verified")
         else:
             store.put(key, data, content_type, encoding=encoding)
     return {"key": key, "bytes": len(data), "sha256": sha256(data)}
@@ -96,8 +108,12 @@ def export_activity(
     existing_keys: set[str] | None = None,
     force: bool = False,
     exercise_sets: Any = None,
+    create_only: bool = False,
 ) -> dict[str, Any]:
     """Export missing artifacts, or replace every canonical artifact when forced."""
+    if create_only and (store is None or existing_keys is None or force):
+        raise ValueError("Create-only activity export needs a store and known keys")
+    write = partial(_write_or_upload, create_only=create_only)
     activity_id = activity.get("activityId")
     if not activity_id:
         raise ValueError("Activity has no Garmin activityId")
@@ -133,9 +149,18 @@ def export_activity(
         original = garmin.download_activity(
             activity_id, dl_fmt=Garmin.ActivityDownloadFormat.ORIGINAL
         )
-        fit_data = extract_fit(original)
+        if create_only:
+            try:
+                fit_data = extract_fit(original)
+                decoded = decode_fit(fit_data, activity=activity, exercise_sets=exercise_sets)
+                if decoded["decode_errors"]:
+                    raise ValueError("FIT decoder reported invalid records")
+            except (TypeError, ValueError) as exc:
+                raise InvalidActivityArtifact("Invalid activity FIT export") from exc
+        else:
+            fit_data = extract_fit(original)
         record["files"].append(
-            _write_or_upload(
+            write(
                 output, fit_key, fit_data, "application/octet-stream", store
             )
         )
@@ -154,11 +179,12 @@ def export_activity(
 
                     log_failure(exc, stage="granular_export")
                     exercise_sets = {"error": str(exc)}
-        decoded = decode_fit(fit_data, activity=activity, exercise_sets=exercise_sets)
+        if decoded is None:
+            decoded = decode_fit(fit_data, activity=activity, exercise_sets=exercise_sets)
         record["fit_messages"] = decoded["message_counts"]
         record["strength_sets"] = len(decoded["normalized_strength_sets"])
         record["files"].append(
-            _write_or_upload(
+            write(
                 output,
                 json_key,
                 gzip_json(decoded),
@@ -170,14 +196,20 @@ def export_activity(
 
     if is_endurance_activity(kind):
         tcx = None
+        endurance = None
         if tcx_key not in known:
             from garminconnect import Garmin
 
             tcx = garmin.download_activity(
                 activity_id, dl_fmt=Garmin.ActivityDownloadFormat.TCX
             )
+            if create_only:
+                try:
+                    endurance = normalize_endurance_session(activity, tcx)
+                except (BadGzipFile, EOFError, TypeError, ValueError, ZlibError) as exc:
+                    raise InvalidActivityArtifact("Invalid activity TCX export") from exc
             compressed_tcx = gzip_bytes(tcx)
-            tcx_record = _write_or_upload(
+            tcx_record = write(
                 output,
                 tcx_key,
                 compressed_tcx,
@@ -194,7 +226,8 @@ def export_activity(
                 if store is None:
                     raise ValueError("Existing TCX data requires an R2 store for normalization")
                 tcx = store.get(tcx_key)
-            endurance = normalize_endurance_session(activity, tcx)
+            if endurance is None:
+                endurance = normalize_endurance_session(activity, tcx)
             # Compute once during a normal joint export. Never fetch an extra
             # FIT/JSON source merely to enrich a partial or historical repair.
             if decoded is not None and "run" in kind.lower():
@@ -205,7 +238,7 @@ def export_activity(
                 )
             record["endurance_trackpoints"] = endurance["summary"]["trackpoint_count"]
             record["files"].append(
-                _write_or_upload(
+                write(
                     output,
                     endurance_key,
                     gzip_json(endurance),

@@ -1,17 +1,41 @@
 """Scheduled refresh entry, real bounded engines, synthetic SDK/source boundaries."""
+import gzip
 import json
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import pytest
+from garmin_fit_sdk import Encoder
+from garminconnect.exceptions import GarminConnectNotFoundError
 from history_storage_fixture import BUCKET
 from test_history_baseline_integration import sdk_store
 from test_recent_night_production import DAY, Garmin, GeneralGarmin, NightServer, clock
 
 from pipeline import actions_receipt, health_index_reconcile, refresh
 from pipeline.actions_receipt_schema import configured_schedules, validate_receipt
+from pipeline.coach_backfill import run_one
+from pipeline.granular import decode_fit, gzip_json, normalize_endurance_session
 from pipeline.health_sync import store_day
+
+
+def run_receipted_refresh(monkeypatch, tmp_path, event, cron, server, source):
+    receipt = tmp_path / 'receipt.json'
+    diagnostics = tmp_path / 'diagnostics.json'
+    entry = refresh.main
+    monkeypatch.setenv('GITHUB_RUN_ATTEMPT', '1')
+    monkeypatch.setenv('GITHUB_SHA', 'a' * 40)
+    with monkeypatch.context() as test:
+        test.setattr(refresh, 'main', lambda: entry(store_factory=lambda: sdk_store(server), login=lambda: source))
+        assert actions_receipt.main(['--workflow', 'refresh.yml', '--receipt', str(receipt), '--',
+            '--workflow', '--data-dir', str(tmp_path / 'data'), '--diagnostics-file', str(diagnostics)]) == 0
+    data = validate_receipt(json.loads(receipt.read_bytes()))
+    assert data['event'] == event and data['context_status'] == 'valid'
+    assert data['cron_expression'] == (cron or None)
+    assert data['cron_timezone'] == ('Europe/Oslo' if cron else None)
+    assert data['trigger_provenance'] == 'unavailable' and data['scheduled_for'] is None
+    return json.loads(diagnostics.read_bytes())
 
 
 def test_receipt_registry_exposes_current_oslo_routes_and_retains_legacy_reads():
@@ -221,7 +245,7 @@ def test_actual_night_entry_stores_sources_and_defers_reference_products(monkeyp
     result = refresh.main(store_factory=lambda: sdk_store(server), login=lambda: source)
     assert [row['stage'] for row in result['stages']] == [
         'restore_summaries', 'refresh_summaries', 'recent_health', 'recent_body',
-        'night_reference_corrections', 'health_indexes']
+        'night_reference_corrections', 'night_running_activities', 'health_indexes']
     assert (tmp_path / 'data/activities.csv').exists()
     assert (tmp_path / 'data/health_daily.csv').exists()
     assert not any(key.startswith('backfill/') for key in server.objects)
@@ -231,6 +255,143 @@ def test_actual_night_entry_stores_sources_and_defers_reference_products(monkeyp
     assert f'refresh/checks/v1/night/{DAY}.json' in server.objects
     for stream in ('activities', 'health'):
         assert f'refresh/checks/v1/summary/{stream}/reconciliation.json' in server.objects
+
+
+def test_actual_scheduled_night_completes_a_late_run_without_replacing_its_fit(monkeypatch, tmp_path, capsys):
+    clock(monkeypatch)
+    monkeypatch.setattr('pipeline.sources.garmin_health.time.sleep', lambda _: None)
+    for key, value in {'GITHUB_EVENT_NAME': 'schedule', 'REFRESH_EVENT': 'schedule',
+                       'ACTIONS_CRON_EXPRESSION': '15 3 * * *', 'REFRESH_SCHEDULED_MODE': '',
+                       'GITHUB_RUN_ID': '506', 'TRAINING_READINESS_ENABLED': 'false'}.items():
+        monkeypatch.setenv(key, value)
+
+    def workout(activity_id, sport, day):
+        return {"activityId": activity_id, "activityName": "Synthetic session",
+                "activityType": {"typeKey": sport}, "startTimeGMT": day + " 20:00:00",
+                "startTimeLocal": day + " 22:00:00", "movingDuration": 1800, "distance": 5000}
+
+    late = workout(42, "running", "2026-09-29")
+    finished = workout(43, "running", "2026-09-29")
+    ride = workout(44, "cycling", "2026-09-29")
+    old = workout(45, "running", "2026-09-25")
+    ready_files = workout(46, "running", "2026-09-29")
+    corrected = workout(47, "running", "2026-09-29")
+    tcx = (b'<TrainingCenterDatabase><Activities><Activity Sport="Running">'
+           b'<Id>2026-09-29T20:00:00Z</Id><Lap StartTime="2026-09-29T20:00:00Z">'
+           b'<TotalTimeSeconds>1800</TotalTimeSeconds><DistanceMeters>5000</DistanceMeters>'
+           b'<Track><Trackpoint><Time>2026-09-29T20:00:00Z</Time><DistanceMeters>0</DistanceMeters>'
+           b'</Trackpoint><Trackpoint><Time>2026-09-29T20:30:00Z</Time><DistanceMeters>5000</DistanceMeters>'
+           b'</Trackpoint></Track></Lap></Activity></Activities></TrainingCenterDatabase>')
+
+    class AfterEveningSync(GeneralGarmin):
+        downloads = []
+        details = []
+        response = "not_found"
+        include_corrected = False
+
+        def connectapi(self, path, params=None):
+            if path == self.garmin_connect_activities:
+                rows = [late, finished, ride, old, ready_files]
+                if self.include_corrected:
+                    rows.append(corrected)
+                start = int(params["start"])
+                return rows[start:start + int(params["limit"])]
+            return super().connectapi(path, params)
+
+        def get_activity(self, activity_id):
+            self.details.append(activity_id)
+            if activity_id == "47":
+                return {**corrected, "activityType": {"typeKey": "yoga"}}
+            assert activity_id == "42"
+            return late
+
+        def download_activity(self, activity_id, *, dl_fmt):
+            self.downloads.append((str(activity_id), dl_fmt.name))
+            assert self.downloads[-1] == ("42", "TCX")
+            if self.response == "not_found":
+                raise GarminConnectNotFoundError("Synthetic TCX not published yet")
+            if self.response == "invalid":
+                return bytes.fromhex("1f8b0800000000000000ffffff0000000000000000")
+            return tcx
+
+    server, source = NightServer(), AfterEveningSync()
+    store = sdk_store(server)
+    encoder = Encoder()
+    encoder.write_mesg({"mesg_num": 18, "start_time": datetime(2026, 9, 29, 20, tzinfo=UTC),
+                        "timestamp": datetime(2026, 9, 29, 20, 30, tzinfo=UTC), "sport": "running"})
+    fit_key = "activities/2026/42/activity.fit"
+    fit = bytes(encoder.close())
+    store.put(fit_key, fit, "application/octet-stream")
+    original = server.objects[fit_key]
+    store.put("coach/profiles/v1/2026-01-01/test.json", json.dumps({
+        "profile_id": "test", "effective_from": "2026-01-01",
+        "zones": [{"label": "test", "min_bpm": 100, "max_bpm": 150}],
+    }).encode(), "application/json")
+    prefix = "activities/2026/43"
+    finished_selection = f"{prefix}/coach-input/v1/latest-ready.json"
+    awaiting_coach = "activities/2026/46"
+    for stored_prefix, dto in ((prefix, finished), (awaiting_coach, ready_files)):
+        for name, body in {
+            "activity.fit": fit, "activity.tcx": tcx,
+            "activity.v1.json": gzip_json(decode_fit(fit, activity=dto)),
+            "activity.endurance.v1.json": gzip_json(normalize_endurance_session(dto, tcx)),
+        }.items():
+            store.put(f"{stored_prefix}/{name}", body, "application/octet-stream")
+    run_one(activity={"id": "43", "date": "2026-09-29", "name": "Synthetic session",
+                      "type": "running", "moving_seconds": 1800}, store=store)
+    finished_analysis = json.loads(server.objects[finished_selection][0])["analysis_key"]
+    server.puts.clear()
+
+    report = run_receipted_refresh(monkeypatch, tmp_path, 'schedule', '15 3 * * *', server, source)
+
+    assert report["status"] == "partial"
+    assert report['stages'][-1]['stage'] == 'health_indexes'
+    assert f'{fit_key.removesuffix("activity.fit")}activity.tcx' not in server.objects
+    assert server.objects[fit_key] == original
+    assert fit_key not in server.puts
+    recovered = json.loads(server.objects[f'{awaiting_coach}/coach-input/v1/latest-ready.json'][0])
+    assert recovered["analysis_key"] in server.objects
+
+    source.response = "invalid"
+    monkeypatch.setenv('GITHUB_RUN_ID', '507')
+    report = run_receipted_refresh(monkeypatch, tmp_path, 'schedule', '15 3 * * *', server, source)
+    assert report["status"] == "partial"
+    assert 'activities/2026/42/activity.tcx' not in server.objects
+
+    source.response = "ready"
+    monkeypatch.setenv('GITHUB_RUN_ID', '508')
+    report = run_receipted_refresh(monkeypatch, tmp_path, 'schedule', '15 3 * * *', server, source)
+    assert source.downloads == [("42", "TCX")] * 3
+    assert source.details == ["42"] * 3
+    assert server.objects[fit_key] == original
+    assert fit_key not in server.puts
+    assert not any(key.startswith(f"{prefix}/") for key in server.puts)
+    selected = json.loads(server.objects['activities/2026/42/coach-input/v1/latest-ready.json'][0])
+    assert selected["analysis_key"] in server.objects
+    assert report['stages'][-1]['stage'] == 'health_indexes'
+
+    monkeypatch.setenv('GITHUB_RUN_ID', '509')
+    warm = run_receipted_refresh(monkeypatch, tmp_path, 'schedule', '15 3 * * *', server, source)
+    assert next(row for row in warm['stages'] if row['stage'] == 'night_running_activities')["status"] == "complete"
+    assert source.downloads == [("42", "TCX")] * 3
+    assert source.details == ["42"] * 3
+
+    # Broken existing analysis and an explicit source sport correction stay untouched.
+    store.put(finished_analysis, gzip.compress(server.objects[finished_analysis][0]), "application/json")
+    saved = (server.objects[finished_selection], server.objects[finished_analysis])
+    server.puts.clear()
+    capsys.readouterr()
+    source.include_corrected = True
+    monkeypatch.setenv('GITHUB_RUN_ID', '510')
+    held = run_receipted_refresh(monkeypatch, tmp_path, 'schedule', '15 3 * * *', server, source)
+    assert next(row for row in held['stages'] if row['stage'] == 'night_running_activities')["status"] == "partial"
+    counts = next(json.loads(line) for line in capsys.readouterr().out.splitlines()
+                  if line.startswith('{"kind": "night_running_refresh"'))
+    assert counts["blocked_activity_count"] == 2
+    assert source.details == ["42"] * 3 + ["47"]
+    assert source.downloads == [("42", "TCX")] * 3
+    assert (server.objects[finished_selection], server.objects[finished_analysis]) == saved
+    assert not any(key.startswith((f"{prefix}/", "activities/2026/47/")) for key in server.puts)
 
 
 @pytest.mark.parametrize('morning', [False, True])

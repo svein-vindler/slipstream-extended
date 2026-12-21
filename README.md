@@ -175,7 +175,9 @@ index build. Garmin's recorded local times handle travel nights; set
 Ordinary incremental Refresh runs daily at 03:15 in `Europe/Oslo`. Its bounded
 morning route checks the current local night at 08:00 on weekdays and 10:00 on
 weekends, with native DST handling. Changed activities and targeted Coach Input
-run at 12:00 and 18:00. Garmin jobs retain the shared serialized queue. See
+run at 12:00 and 18:00. The night refresh also fills missing activity files and
+Coach Input for a bounded set of recent runs. Garmin jobs retain the shared
+serialized queue. See
 [workflow schedules](docs/ACTIONS_RUN_VERIFICATION.md#fixed-workflow-mapping).
 Historical backfill workflows retain their independently
 configured schedules and manual entry points. They skip existing objects,

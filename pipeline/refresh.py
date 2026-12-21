@@ -11,6 +11,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from . import (
     fetch,
@@ -250,7 +251,8 @@ def run(
     def stage(name, operation, *, storage=True, same_budget=False):
         nonlocal last_store, publication_store, startup_saved
         expects_source = name in {"refresh_summaries", "historical_health", "recent_health", "recent_body",
-                                  "manual_activity", "latest_activity", "latest_night"} and not request.repair_only
+                                  "manual_activity", "latest_activity", "latest_night",
+                                  "night_running_activities"} and not request.repair_only
         # Separate step budgets; one client/inventory and conservative bucket
         # accounting across this serial run. Custom non-R2 adapters retain
         # their factory semantics.
@@ -386,7 +388,13 @@ def run(
                 max_days=3, health_csv=(data / "health_daily.csv").read_bytes(), store=store, garmin=provider.get()))
             if source_only_night:
                 from .night_reference_corrections import run as correct_night_references
+                from .night_running_refresh import run as complete_night_runs
+
                 stage("night_reference_corrections", correct_night_references)
+                stage("night_running_activities", lambda store: complete_night_runs(
+                    summary=data / "activities.csv", store=store, garmin=provider.get(),
+                    today=datetime.now(ZoneInfo(os.environ.get("HEALTH_TIMEZONE") or "UTC")).date()),
+                    same_budget=True)
             if request.include_granular:
                 stage("manual_activity", lambda store: manual_activity_refresh.run(
                     baseline=baseline, summary=data / "activities.csv", run_id=request.run_id,
