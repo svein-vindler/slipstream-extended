@@ -425,9 +425,9 @@ def test_refresh_actual_general_pipeline_reports_partial_without_failing_the_com
     stages = observation["diagnostics"]["stages"]
     assert [row["stage"] for row in stages] == [
         "restore_summaries", "refresh_summaries", "recent_health", "recent_body",
-        "night_reference_corrections", "health_indexes",
+        "night_reference_corrections", "night_running_activities", "health_indexes",
     ]
-    correction = stages[-2]
+    correction = next(row for row in stages if row["stage"] == "night_reference_corrections")
     assert correction["status"] == "complete"
     assert correction["baseline_refresh"] == {"status": "not_run", "selected_remaining": 0}
     assert correction["garmin_connectapi_calls"] == 0

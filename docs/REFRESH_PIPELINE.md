@@ -23,6 +23,14 @@ The night job stores verified source data, retains invalidations, and reports
 reference publication as deferred to the morning. Run
 `python -m pipeline.refresh_summaries --force-reconcile` explicitly for wide
 summary reconciliation (30-day activity lookback and fourteen health dates).
+The night flow also uses its refreshed activity summary to complete up to five
+incomplete Garmin runs from the current and two preceding local dates. It
+inspects stored files for at most twenty activities, creates missing FIT, TCX and
+normalized objects without replacing existing files, and generates Coach Input
+when the inputs are ready. Pending or deferred runs are reported as partial.
+Complete runs are verified from stored data without Garmin detail or binary
+requests. An unverified existing Coach selection or a derived file without
+its corresponding raw export stays pending for separate reconciliation.
 Its other scheduled entry runs one bounded morning flow at 08:00 Monday-Friday
 or 10:00 Saturday-Sunday. The existing `--workflow` entry selects this flow from
 `REFRESH_EVENT` and `ACTIONS_CRON_EXPRESSION`; manual inputs keep their meanings.

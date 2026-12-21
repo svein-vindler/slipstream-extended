@@ -41,6 +41,7 @@ _STAGES = frozenset(
         "recent_health",
         "recent_body",
         "manual_activity",
+        "night_running_activities",
         "training_context",
         "health_indexes",
         "refresh-diagnostics-publication",
