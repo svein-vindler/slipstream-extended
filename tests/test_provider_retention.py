@@ -182,10 +182,11 @@ def test_repeated_partial_hrv_is_byte_stable_and_does_not_keep_stale_consumer_co
 )
 def test_unverifiable_prior_hrv_fails_before_any_write(body):
     from pipeline.health_sync import store_day
+    from pipeline.r2_store import R2ObjectSnapshot
 
     class Store(NightStoreProtocol):
-        def get_bounded(self, *args):
-            return body
+        def get_snapshot(self, *args, **kwargs):
+            return R2ObjectSnapshot(body, None)
 
         def put_if_changed(self, *args, **kwargs):
             raise AssertionError("Must preserve prior bytes")

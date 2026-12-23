@@ -185,13 +185,15 @@ def store_day(store, stream: str, day: str, raw: Any) -> dict[str, Any]:
     payload = normalize_day(stream, day, raw)
     key = f"{ROOTS[stream]}/{day[:4]}/{day[5:7]}/{day}.json"
     source = raw.get("_slipstream_source")
+    publication_options = {}
     if stream == "hrv" and isinstance(source, dict) and source.get("provider") in {"legacy", "personal"}:
         from .provider_retention import preserve_provider_hrv
-        payload = preserve_provider_hrv(store, key, day, payload, source["provider"])
+        payload, preimage = preserve_provider_hrv(store, key, day, payload, source["provider"])
+        publication_options["expected_preimage"] = preimage
     data = gzip_json(payload)
     if stream in NIGHT_STREAMS:
         from .night_baseline_refresh import publish_source
-        written = publish_source(store, key, data, "application/json", encoding="gzip")
+        written = publish_source(store, key, data, "application/json", encoding="gzip", **publication_options)
     else:
         write = getattr(store, "put_if_changed", None)
         if callable(write):
