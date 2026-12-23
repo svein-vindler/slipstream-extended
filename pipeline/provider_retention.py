@@ -6,6 +6,7 @@ import gzip
 import io
 import json
 import math
+import zlib
 from datetime import UTC, datetime
 
 from botocore.exceptions import ClientError
@@ -71,10 +72,13 @@ def _keep_fields(previous, incoming):
 
 
 def preserve_provider_hrv(store, key, day, payload, provider):
+    """Return merged HRV and the verified stored bytes (None means absent)."""
     if provider not in {"legacy", "personal"}:
         raise ValueError("Unknown HRV provider.")
     try:
-        stored = store.get_bounded(key, MAX_STORED_BYTES)
+        snapshot = store.get_snapshot(key, max_bytes=MAX_STORED_BYTES)
+        stored = snapshot.data
+        encoding = snapshot.encoding
     except ClientError as error:
         if not missing_object(error):
             raise
@@ -83,6 +87,9 @@ def preserve_provider_hrv(store, key, day, payload, provider):
     if stored is not None:
         if not isinstance(stored, bytes) or len(stored) > MAX_STORED_BYTES:
             raise ValueError("Retained HRV object exceeds its limit.")
+        if (encoding not in (None, "", "identity", "gzip")
+                or encoding == "gzip" and not stored.startswith(b"\x1f\x8b")):
+            raise ValueError("Retained HRV encoding cannot be verified.")
         try:
             if stored[:2] == b"\x1f\x8b":
                 with gzip.GzipFile(fileobj=io.BytesIO(stored)) as stream:
@@ -92,7 +99,7 @@ def preserve_provider_hrv(store, key, day, payload, provider):
             if len(decoded) > MAX_DECODED_BYTES:
                 raise ValueError("Retained HRV decode exceeds its limit.")
             previous = json.loads(decoded)
-        except (OSError, UnicodeError, ValueError, RecursionError):
+        except (OSError, EOFError, zlib.error, UnicodeError, ValueError, RecursionError):
             raise ValueError("Retained HRV object cannot be verified.") from None
         if (
             not isinstance(previous, dict)
@@ -148,4 +155,4 @@ def preserve_provider_hrv(store, key, day, payload, provider):
     encoded = json.dumps(result, sort_keys=True, allow_nan=False).encode("utf-8")
     if len(encoded) > MAX_DECODED_BYTES:
         raise ValueError("HRV result exceeds its limit.")
-    return json.loads(encoded)
+    return json.loads(encoded), stored
