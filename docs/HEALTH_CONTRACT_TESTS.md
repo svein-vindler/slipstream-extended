@@ -64,6 +64,9 @@ Ordinary history reads remain read-only. They report stale indexes and return
 canonical data where needed; the pipeline performs persisted index repair.
 Changing a derived index alone does not claim a new successful Garmin check.
 
+The optional Python [morning source plan](MORNING_SOURCE_PLAN.md) has a separate
+synthetic collection regression in `tests/test_morning_source_plan.py`.
+
 ## Personal HRV morning regression
 
 `tests/test_personal_hrv_morning.py` and the Worker test
