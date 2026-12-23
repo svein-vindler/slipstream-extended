@@ -101,7 +101,12 @@ def run_command(
 
 
 def _run_scheduled_command(operation, *, store_factory, login, now=None, defer_references=False,
-                           allow_admission_drain=True, **kwargs):
+                           allow_admission_drain=True, source_plan=None, **kwargs):
+    sources = None
+    if source_plan is not None:
+        from .morning_source_plan import MorningSources
+
+        sources = MorningSources(source_plan, login)
     store = store_factory()
     instant = now or datetime.now(timezone.utc)
     if instant.tzinfo is None or instant.utcoffset() is None:
@@ -111,18 +116,22 @@ def _run_scheduled_command(operation, *, store_factory, login, now=None, defer_r
     garmin = None
     def source():
         nonlocal garmin
+        if sources is not None:
+            return sources
         garmin = garmin or login()
         return garmin
 
     if not _stored_current_night(store, wake_date, instant):
         night = recent_health.run(days=1, store=store, garmin=source(), today=local_day,
                                   night_references=True, defer_fresh_references=True,
-                                  allow_admission_drain=allow_admission_drain)
+                                  allow_admission_drain=allow_admission_drain,
+                                  **({"source_plan": sources} if sources is not None else {}))
     else:
         from .latest_night import collect_heart_rate
 
-        hr = collect_heart_rate(store, garmin, [wake_date],
-            timezone=os.environ.get("HEALTH_TIMEZONE"), reuse_checks=True, now=instant, login=source)
+        hr = collect_heart_rate(store, sources if sources is not None else garmin, [wake_date],
+            timezone=os.environ.get("HEALTH_TIMEZONE"), reuse_checks=True, now=instant, login=source,
+            **({"sleep_sources": {}} if sources is not None else {}))
         night = {"heart_rate": hr, "baseline_refresh": (
             {"status": "not_run_source_failure"} if hr["status"] == "import_error"
             else {"status": "bounded_pending", "selected_remaining": 10})}
@@ -134,6 +143,8 @@ def _run_scheduled_command(operation, *, store_factory, login, now=None, defer_r
     # Keep explicit clocks fixed; sample normal execution again after source and job work.
     validation_now = now if now is not None else datetime.now(timezone.utc)
     night["baseline_refresh"] = refresh_current_night(store, wake_date, now=validation_now)
+    if sources is not None:
+        night["source_plan"] = sources.report()
     if isinstance(result, dict):
         result["night_followup"] = night
         result["baseline_refresh"] = night["baseline_refresh"]
@@ -154,16 +165,16 @@ def _current_night_responses_rejected(night, wake_date):
             ])
 
 
-def run_morning(*, store, login, now=None):
+def run_morning(*, store, login, now=None, source_plan=None):
     """Reconcile the current night and its rolling references."""
     if os.environ.get("GITHUB_EVENT_NAME") != "schedule":
         raise ValueError("Morning follow-up requires a scheduled invocation")
     result, wake_date = _run_scheduled_command(lambda **kwargs: {}, store_factory=lambda: store, login=login, now=now,
-                                               allow_admission_drain=False)
+                                               allow_admission_drain=False, source_plan=source_plan)
     night = result["night_followup"]
     streams = night.get("streams", {})
     heart = night.get("heart_rate", {})
-    if ((any(row.get("source_errors", 0) for row in streams.values())
+    if source_plan is None and ((any(row.get("source_errors", 0) for row in streams.values())
          and not _current_night_responses_rejected(night, wake_date))
             or heart.get("status") == "import_error"
             or any(row.get("status") in {"invalid_response", "import_error"}

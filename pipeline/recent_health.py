@@ -22,17 +22,26 @@ MAX_DAYS = 14
 def run(
     *, days: int = 3, streams=NIGHT_STREAMS, store=None, garmin=None, today: date | None = None,
     night_references=False, heart_rate=None, defer_fresh_references=False, source_only_night=False,
-    allow_admission_drain=True,
+    allow_admission_drain=True, source_plan=None,
 ) -> dict:
     selected = tuple(dict.fromkeys(streams))
     if (not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= MAX_DAYS
             or not selected or any(stream not in NIGHT_STREAMS for stream in selected)):
         raise ValueError("Choose sleep/HRV and a 1-14 day overlap")
     store = store or R2Store()
-    garmin = garmin or _login()
+    if source_plan is not None:
+        from .morning_source_plan import MorningSources
+
+        if (not isinstance(source_plan, MorningSources) or days != 1
+                or garmin is not None and garmin is not source_plan):
+            raise ValueError("Source plans require one explicit morning connection group")
+        garmin = source_plan
+    else:
+        garmin = garmin or _login()
     from .sources.provider_capabilities import capabilities_for
 
-    supported = capabilities_for(garmin)
+    supported = ({"sleep_stages": source_plan.supported("sleep_stages")}
+                 if source_plan is not None else capabilities_for(garmin))
     end = today or date.today()
     from .night_baseline_refresh import RecordedSourceHold, source_capacity
 
@@ -114,6 +123,10 @@ def run(
 
             wake_dates = sorted({row["date"] for records in all_records.values() for row in records})
             timezone = os.environ.get("HEALTH_TIMEZONE")
+            if source_plan is not None and not source_plan.same_provider("sleep_stages", "heart_rate_readings"):
+                # Do not silently supplement the selected pulse provider from
+                # a different connection's sleep response.
+                sleep_sources = {}
             report["heart_rate"] = (
                 use_sleep_pulse(store, garmin, wake_dates, heart_rate, timezone=timezone, sleep_sources=sleep_sources)
                 if heart_rate is not None else collect_heart_rate(
@@ -132,6 +145,8 @@ def run(
         else:
             report["baseline_refresh"] = deferred if deferred is not None else refresh_pending(store)
     log_report("recent_health", report)
+    if source_plan is not None:
+        report["source_plan"] = source_plan.report()
     return report
 
 
