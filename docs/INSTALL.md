@@ -117,6 +117,10 @@ connection) or `personal` (Garmin's official Personal API). See the current
 Garmin price, numerical quotas, Connect+ requirements and general history limits
 were not established by those reviewed sources; check Garmin's current terms.
 
+For optional overrides limited to sleep stages, HRV and pulse, see the
+[morning source plan](MORNING_SOURCE_PLAN.md). The supplied workflows keep
+one installation default.
+
 Compare features locally without logging in or requesting data:
 
 ```bash
