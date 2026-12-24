@@ -23,7 +23,7 @@
     "@cloudflare/vitest-plugin": "1.11.1",
     "@modelcontextprotocol/client": "2.4.0",
     "@types/node": "^26.6.11",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "vitest": "^4.1.12",
     "wrangler": "4.172.1"
   },
