@@ -4,13 +4,13 @@
 #
 #    pip-compile --generate-hashes --index-url=https://pypi.org/simple --newline=LF --no-emit-index-url --no-strip-extras --output-file=requirements.txt --pip-args='--retries 0 --timeout 20 --keyring-provider disabled' requirements.in
 #
-boto3==1.44.21 \
-    --hash=sha256:4fd91567b81c77f45ef55843998a1f8a9afe1cd76b5696564911ad8ef7917803 \
-    --hash=sha256:a205e807ca85035f6984b2b10da71085e8bb0f7641e849f496bcddff9a3232a2
+boto3==1.45.5 \
+    --hash=sha256:2c409a88c1da3402fbd6d0db87dc4bd77d0815b4ae95f9dc8a79cd7164900b82 \
+    --hash=sha256:f1f254d8a83fcc177244188361172ebfc33a6de4b033523b9a233f8f73a722b8
     # via -r requirements.in
-botocore==1.44.22 \
-    --hash=sha256:4a453149555deadb4a75ec8f40147f89b1e71c5d8260a66a7f8fd0f81a7fa7b2 \
-    --hash=sha256:fa327eefd8859c23fd0c0bc9868044f7ae60c180044c88fca077f54d37679d54
+botocore==1.45.8 \
+    --hash=sha256:5f17347946d1d13293c2ffba1b8c3ea614adf7a1e55f15190db1325527f05464 \
+    --hash=sha256:af24fc2f48b7219ebf327d277c0f1be9bced28151f8a3635e98a5c3c8f4f48b6
     # via
     #   boto3
     #   s3transfer
