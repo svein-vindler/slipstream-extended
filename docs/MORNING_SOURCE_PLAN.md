@@ -1,8 +1,50 @@
 # Explicit morning source plan
 
-`run_morning(..., source_plan=plan)` is an optional Python interface for one
-current morning. Existing callers, command lines and scheduled jobs keep their
-single selected connection. No workflow enables the new interface.
+## Scheduled refresh
+
+Leave `GARMIN_MORNING_SOURCES` unset to keep the existing single connection
+and error handling. The shipped workflows do not set it and supply only the
+installation's selected credential. Setting a repository variable by itself
+does not enable a second connection.
+
+The scheduled morning entry in `pipeline.refresh --workflow` accepts one
+nonempty JSON object in the job environment. With a legacy default, this
+example selects Personal for HRV and pulse while keeping sleep on legacy.
+
+```json
+{"hrv_readings":"personal","heart_rate_readings":"personal"}
+```
+
+With a Personal default, `{"sleep_stages":"legacy"}` selects legacy for sleep.
+Omitted products inherit the installation default from `GARMIN_PROVIDER` or
+`GARMIN_PROVIDER_FILE`. The implicit default is legacy. Explicit choices must
+be supported. Inherited Personal sleep remains unsupported.
+
+The two morning schedules use the same validation before storage or login.
+Manual dispatch with this setting is rejected. The separate overnight schedule
+ignores the setting. Other jobs, historical work and local refresh have no
+per-product routing. Blank text, an empty object, duplicate or unknown keys,
+other products, unknown providers, and maps over 4096 characters are rejected.
+
+`configured_morning_plan(env)` in `pipeline.morning_source_plan` returns
+`None` when the setting is absent. Otherwise it requires a common verified
+account binding in `GARMIN_ACCOUNT` or the installation metadata. Each selected
+connection needs exactly one credential source in its existing environment
+variable or the corresponding `_FILE`. Use `GARMINTOKENS` for legacy and
+`GARMIN_PERSONAL_API_KEY` for Personal. Keep credentials out of the map.
+The job fixes the plan once and opens credential files lazily at login.
+Removing the setting restores the original behavior on the next invocation.
+
+The refresh diagnostics include the selected routes, login attempts, logical
+calls and sanitized failures under `source_plan`. Legacy connectapi counters
+exclude Personal. Previously verified checks can satisfy a resumed morning
+even when the plan changes. Routes describe which connection would perform a
+new read. A reused pulse day prevents the job from claiming a new check of the
+entire pulse scope. This feature does not reprocess history or verify a switch.
+
+## Direct Python use
+
+`run_morning(..., source_plan=plan)` accepts an explicit plan for one morning.
 
 Build the immutable plan before collection with `morning_plan(default, overrides,
 alternate=...)` from `pipeline.morning_source_plan`. Both selections are existing
@@ -73,7 +115,9 @@ does not prove complete pulse or reference coverage. Storage, budget, unknown
 write and publication errors still propagate. Standard callers retain their
 existing source-failure behavior.
 
-`tests/test_morning_source_plan.py` uses actual `run_morning` and `recent_health`,
+The scheduled entry is covered by `tests/test_morning_provider_config.py`,
+including both default directions, partial results, a resumed job and rejected
+settings. `tests/test_morning_source_plan.py` uses actual `run_morning` and `recent_health`,
 the real guarded legacy SDK and Personal adapter over synthetic HTTP, and
 `HealthClient`/`R2Store`. It checks both useful default directions, explicit pulse,
 account mismatches, auth/service/rate failures, malformed/wrong-date data,

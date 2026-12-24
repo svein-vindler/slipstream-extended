@@ -1,10 +1,12 @@
 """Explicit, invocation-local morning routes. No implicit connection fallback."""
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from .sources.provider_capabilities import capabilities
-from .sources.provider_config import ProviderSelection, validate_account
+from .sources.provider_config import ProviderSelection, selection, validate_account
 
 PRODUCT_METHODS = {
     "sleep_stages": "get_sleep_data",
@@ -53,6 +55,50 @@ def morning_plan(default: ProviderSelection, overrides: dict[str, str], *,
             raise ValueError("Selected provider does not support this product.")
         routes.append(Route(product, provider, supported))
     return MorningSourcePlan(tuple(routes), choices)
+
+
+def configured_morning_plan(env: Mapping[str, str]) -> MorningSourcePlan | None:
+    """Resolve one explicit product map against the installation's account and default."""
+    if "GARMIN_MORNING_SOURCES" not in env:
+        return None
+
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("Duplicate morning product.")
+        return result
+
+    try:
+        raw = env["GARMIN_MORNING_SOURCES"]
+        if type(raw) is not str or len(raw) > 4096:
+            raise ValueError
+        overrides = json.loads(raw, object_pairs_hook=unique)
+        if (type(overrides) is not dict or not overrides or not overrides.keys() <= PRODUCT_METHODS.keys()
+                or any(value not in ("legacy", "personal") for value in overrides.values())):
+            raise ValueError
+    except (ValueError, RecursionError):
+        raise ValueError("Invalid GARMIN_MORNING_SOURCES product map.") from None
+
+    default = selection(env)
+    validate_account(default.account)
+    alternate = None
+    if any(provider != default.provider for provider in overrides.values()):
+        # The installation metadata identifies the default, never a second account.
+        other = "personal" if default.provider == "legacy" else "legacy"
+        target = dict(env)
+        target.pop("GARMIN_PROVIDER_FILE", None)
+        target.update(GARMIN_PROVIDER=other, GARMIN_ACCOUNT=default.account)
+        alternate = selection(target)
+    plan = morning_plan(default, overrides, alternate=alternate)
+    selected = {route.provider for route in plan.routes if route.supported}
+    for choice in plan._selections:
+        if choice.provider in selected:
+            name = choice.credential_name
+            value, path = env.get(name), env.get(name + "_FILE")
+            if (bool(value) == bool(path) or type(value or path) is not str
+                    or not (value or path).strip()):
+                raise ValueError("Choose one credential source per selected morning connection.")
+    return plan
 
 
 class MorningSourceError(RuntimeError):
@@ -116,7 +162,7 @@ class MorningSources:
         self._routes = {route.product: route for route in plan.routes}
         self._clients = {}
         self._failures = {}
-        self.fitness_calls = self.login_attempts = 0
+        self.fitness_calls = self.login_attempts = self.heart_rate_calls = 0
 
     def supported(self, product):
         return self._routes[product].supported
@@ -153,6 +199,7 @@ class MorningSources:
         try:
             client = self._client(provider)
             self.fitness_calls += 1
+            self.heart_rate_calls += int(product == "heart_rate_readings")
             raw = getattr(client, PRODUCT_METHODS[product])(day)
             _validate_response(product, day, raw)
             return raw
@@ -174,4 +221,5 @@ class MorningSources:
         return {"routes": [{"product": route.product, "provider": route.provider,
                             "supported": route.supported} for route in self.plan.routes],
                 "failures": dict(self._failures), "login_attempts": self.login_attempts,
+                "heart_rate_calls": self.heart_rate_calls,
                 "fitness_calls": self.fitness_calls, "fitness_call_limit": MAX_FITNESS_CALLS}

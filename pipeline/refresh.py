@@ -27,6 +27,7 @@ from . import (
     summary_restore,
     training_sync,
 )
+from .actions_receipt_schema import MORNING_SCHEDULES
 from .dispatch_receipt import publish_start, valid_request_id, workflow_receipt
 from .freshness import recent_day, repair_day
 from .granular import json_bytes
@@ -105,8 +106,8 @@ class RefreshRequest:
 
 class MeasuredGarmin:
     """Lazy shared login; count connectapi attempts, without logging arguments."""
-    def __init__(self, login):
-        if login is _login:
+    def __init__(self, login, *, routed=False):
+        if login is _login and not routed:
             from .sources.provider_config import selection
             chosen = selection(os.environ)
             self.login = lambda: login(chosen=chosen)
@@ -119,13 +120,18 @@ class MeasuredGarmin:
         self.elapsed_ms = 0.0
         self.login_ms = None
 
-    def get(self):
-        if self.client is None:
+    def get(self, *, chosen=None):
+        # MorningSources owns the per-provider cache. Personal has no legacy
+        # connectapi hook and must never receive the cached legacy client.
+        if chosen is not None or self.client is None:
             started = time.perf_counter()
             try:
-                self.client = self.login()
+                client = self.login() if chosen is None else self.login(chosen=chosen)
             finally:
-                self.login_ms = (time.perf_counter() - started) * 1000
+                self.login_ms = (self.login_ms or 0) + (time.perf_counter() - started) * 1000
+            if chosen is not None and chosen.provider == "personal":
+                return client
+            self.client = client
             original = getattr(self.client, "connectapi", None)
             self.available = callable(original)
             self.original = original
@@ -186,9 +192,12 @@ def run(
     workflow_context=None,
 ) -> dict:
     request.validate()  # Reject incompatible inputs before login or storage access.
-    morning = (request.scheduled and workflow_context is not None
-               and workflow_context.get("ACTIONS_CRON_EXPRESSION") in {
-                   "0 8 * * 1-5", "0 10 * * 0,6"})
+
+    morning_slot = workflow_context is not None and any(
+        workflow_context.get("ACTIONS_CRON_EXPRESSION") == slot["cron_expression"]
+        for slot in MORNING_SCHEDULES
+    )
+    morning = request.scheduled and morning_slot
     source_only_night = (
         request.scheduled and workflow_context is not None
         and workflow_context.get("REFRESH_EVENT") == "schedule"
@@ -198,7 +207,17 @@ def run(
     startup_saved = startup is None
     data = Path(data_dir)
     baseline = data.parent / ".granular/on-demand-baseline.json"
-    provider = MeasuredGarmin(login)
+    plan = None
+    if workflow_context is not None and "GARMIN_MORNING_SOURCES" in workflow_context and not source_only_night:
+        from .morning_source_plan import configured_morning_plan
+
+        if (not morning or any((request.request_id, request.wake_date, request.activity_id, request.expected_date))
+                or workflow_context.get("REFRESH_EVENT") != "schedule"
+                or workflow_context.get("GITHUB_EVENT_NAME") != "schedule"
+                or os.environ.get("GITHUB_EVENT_NAME") != "schedule"):
+            raise ValueError("Morning source selection requires a scheduled refresh.")
+        plan = configured_morning_plan(workflow_context)
+    provider = MeasuredGarmin(login, routed=plan is not None)
     began = time.perf_counter()
     report = {"schema_version": 1, "kind": "refresh-diagnostics",
               "correlation_id": request.request_id or str(uuid.uuid4()), "mode": request.mode,
@@ -227,6 +246,8 @@ def run(
                 checked = window["source_checked"]
                 add(f"{stream}_summary", checked, "checked" if checked else "failed")
         elif kind == "recent-health-sync":
+            if plan is not None:
+                report["source_plan"] = result["source_plan"]
             report["health_validation_rejections"] = result.get("health_validation_rejections", [])
             for stream, value in result["streams"].items():
                 unsupported = value.get("status") == "unsupported"
@@ -241,8 +262,12 @@ def run(
             if isinstance(hr, dict):
                 states = [row["status"] for row in hr.get("source_results", [])]
                 checked = bool(states) and all(state in {"stored", "garmin_not_ready"} for state in states)
-                add("heart_rate", checked, "not_checked" if not states else "failed" if not checked
-                    else "not_ready" if "garmin_not_ready" in states else "checked")
+                if plan is not None and checked and result["source_plan"]["heart_rate_calls"] < len(states):
+                    # Stored receipts remain valid, but do not date them as fresh provider reads.
+                    add("heart_rate", False, "not_checked")
+                else:
+                    add("heart_rate", checked, "not_checked" if not states else "failed" if not checked
+                        else "not_ready" if "garmin_not_ready" in states else "checked")
         elif kind == "recent-body-sync":
             checked = result["days_checked"] > 0 and result["source_errors"] == 0
             add("body", checked, "not_checked" if not result["days_checked"] else
@@ -338,7 +363,9 @@ def run(
                 str(data), store, flow_id=flow_id,
                 allow_initial=request.mode == "general" and not request.backfill)).base
         if morning:
-            stage("latest_night", lambda store: night_followup.run_morning(store=store, login=provider.get))
+            options = {"source_plan": plan} if plan is not None else {}
+            stage("latest_night", lambda store: night_followup.run_morning(
+                store=store, login=provider.get, **options))
         elif request.mode == "activity":
             stage("latest_activity", lambda store: latest_activity.run(
                 run_id=request.run_id, data_dir=str(data), lookback_days=7,
