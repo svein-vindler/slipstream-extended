@@ -168,6 +168,13 @@ or previous analyses are rewritten by these read-side corrections.
 
 Body Battery and stress use Garmin's recorded 0–100 unit points. Zero is a valid measurement; Garmin stress sentinels -1/-2 are missing readings. The reader does not reconstruct a curve from daily summaries, interpolate gaps or interpret these channels as medical findings. Provenance, source-day missing counts and quality flags remain visible.
 
+For each night, `channels.body_battery.sleep_intervals_30m` counts elapsed half-hours from sleep start.
+`occupied` counts intervals with at least one accepted point. `total` includes any final partial interval.
+Intervals include their start and exclude their end, regardless of display resolution or alignment.
+With no accepted points the field is absent. Missing or rejected input gives no evidence of zero coverage.
+For example, two points at sleep start and six hours later in an eight-hour night give nominal
+`coverage` of 100% but occupy only 2 of 16 intervals. Neither measure proves continuous recording.
+
 Body Battery uses the already fetched ordinary summary source. Stress collection uses one strictly bounded GET for each of at most two latest eligible source dates in an ordinary refresh. The exact fitness endpoint and parameters are allowlisted; retries, redirects and generic SDK routes remain blocked. No new schedule or historical backfill is introduced. An unavailable response preserves valid previously stored observations.
 
 A synthetic ordinary refresh measured 63 SDK calls, 66 connectapi calls and two separately guarded fitness HTTP GETs, with no auth call. The two tiny stress replies totalled 215 bytes. Within that recorded synthetic fixture, signal storage grew from 4146 to 4385 compressed bytes (239 bytes); ordinary refresh storage counts stayed at 26 GET / 0 HEAD / 3 LIST / 24 PUT. The fixture builder also stores synthetic sleep/HRV/index objects, for 30 GET / 2 HEAD / 5 LIST / 30 PUT overall, with 10928 versus 11167 uploaded bytes. These invented payloads do not establish live availability or cost. Repeating identical input avoids signal PUTs.
