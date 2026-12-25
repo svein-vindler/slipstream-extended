@@ -132,6 +132,8 @@ it.each(["2026-07-28", "2025-03-26"])("%s reads Python-produced Body Battery and
   expect(channels.heart_rate.points.map(point => point.value)).toEqual(collected.expected.heart_rate_values);
   expect(channels.hrv.points.map(point => point.value)).toEqual(collected.expected.hrv_values);
   expect(channels.body_battery.points.map(point => point.value)).toEqual([55, 65]);
+  expect(channels.body_battery).toMatchObject({sleep_intervals_30m: {occupied: 2, total: 18}});
+  for (const name of ["heart_rate", "hrv", "stress"]) expect(channels[name]).not.toHaveProperty("sleep_intervals_30m");
   expect(channels.stress.points.map(point => point.value)).toEqual([0, 35, 45, 50]);
   expect(channels.stress).toMatchObject({unit: "points", measurement_kind: "garmin_derived",
     source_missing_value_count: 2, measurement_window_seconds: null,
@@ -183,6 +185,59 @@ it("preserves derived zero while rejecting negative and over-range stored observ
   expect(((value.channels as Row).stress as {points: Array<{value: number}>}).points.map(point => point.value)).toEqual([0, 50]);
 });
 
+it.each(["2026-07-28", "2025-03-26"])("%s distinguishes sparse Body Battery from nominal coverage across views", async protocol => {
+  const start = "2026-10-25T00:07:00Z", end = "2026-10-25T08:07:00Z";
+  await put(sleepKey(), {schema_version: 1, source: "garmin", date: DAY, sleep_start_gmt: start, sleep_end_gmt: end});
+  await put(signalKey(DAY), {schema_version: 1, source: "garmin", date: DAY, channels: {
+    body_battery: {status: "available", unit: "points", readings: [
+      reading(start, 0), reading("2026-10-25T06:07:00Z", 70), reading(end, 95)]},
+  }});
+  const channels = ["body_battery"];
+  const expected = {coverage: 1, valid_points: 2, sleep_intervals_30m: {occupied: 2, total: 16}};
+  const native = success(await call(protocol, "night_signals", {date: DAY, channels}));
+  expect(native).toMatchObject({channels: {body_battery: expected}, resources: {input_points: 3, returned_points: 2}});
+  for (const [resolution, alignment, bins] of [["15m", "sleep_start", 32], ["30m", "utc_clock", 17]]) {
+    const history = success(await call(protocol, "night_signals_history",
+      {start_date: DAY, end_date: DAY, channels, resolution, alignment}));
+    expect(history).toMatchObject({nights: [{channels: {body_battery: {...expected, points: []}}}],
+      resources: {input_points: 3, returned_points: bins}});
+  }
+  expect(calls.filter(call => call.key.startsWith("health/signals/"))).toEqual(
+    Array(3).fill({operation: "get", key: signalKey(DAY)}));
+});
+
+it.each(["2026-07-28", "2025-03-26"])("%s counts distinct validated sleep intervals and omits unknown Body Battery", async protocol => {
+  const start = "2026-10-25T00:07:00Z", end = "2026-10-25T02:08:00Z";
+  await put(sleepKey(), {schema_version: 1, source: "garmin", date: DAY, sleep_start_gmt: start, sleep_end_gmt: end});
+  const battery = async () => {
+    const night = success(await call(protocol, "night_signals", {date: DAY, channels: ["body_battery"]}));
+    return (night.channels as Row).body_battery;
+  };
+  const store = (status: string, readings: Row[]) => put(signalKey(DAY), {
+    schema_version: 1, source: "garmin", date: DAY, channels: {body_battery: {status, unit: "points", readings}},
+  });
+  expect(await battery()).not.toHaveProperty("sleep_intervals_30m");
+  await store("no_data", []);
+  const empty = success(await call(protocol, "night_signals_history", {
+    start_date: DAY, end_date: DAY, channels: ["body_battery"], resolution: "30m",
+  }));
+  const first = (empty.nights as Array<{channels: Row}>)[0].channels.body_battery;
+  expect(first).toMatchObject({status: "no_data", valid_points: 0, coverage: null});
+  expect(first).not.toHaveProperty("sleep_intervals_30m");
+  await store("invalid_response", [reading(start, 10)]);
+  expect(await battery()).not.toHaveProperty("sleep_intervals_30m");
+  const rejected = [reading("2026-10-25T01:07:00Z", 90), reading("2026-10-25T01:07:00Z", 80),
+    reading("2026-10-25T01:37:00Z", -1), reading(end, 10)];
+  await store("available", rejected);
+  expect(await battery()).not.toHaveProperty("sleep_intervals_30m");
+  await store("available", [reading(start, 0)]);
+  expect(await battery()).toMatchObject({coverage: null, sleep_intervals_30m: {occupied: 1, total: 5}});
+  await store("available", [...rejected, reading(start, 0), reading("2026-10-25T00:36:59Z", 30),
+    reading("2026-10-25T00:37:00Z", 40), reading("2026-10-25T00:37:00Z", 40), reading("2026-10-25T02:07:00Z", 85)]);
+  expect(await battery()).toMatchObject({valid_points: 4, sleep_intervals_30m: {occupied: 3, total: 5},
+    quality: {conflicting_timestamps: 1, invalid: 1, duplicates: 1, outside_interval: 1}});
+});
+
 it("counts the native cap cumulatively across selected derived channels", async () => {
   await putCollected();
   const point = (index: number, value: number) => ({timestamp: 1792886400 + index, value,
@@ -198,6 +253,7 @@ it("counts the native cap cumulatively across selected derived channels", async 
   const value = success(await call("2026-07-28", "night_signals", {date: DAY, channels: ["body_battery", "stress"]}));
   expect(value).toMatchObject({status: "budget_exhausted", quality_flags: ["native_point_limit"],
     resources: {returned_points: 0}, channels: {body_battery: {points: []}, stress: {points: []}}});
+  expect((value.channels as Row).body_battery).not.toHaveProperty("sleep_intervals_30m");
   expect(Object.keys(value.channels as Row)).toEqual(["body_battery", "stress"]);
 });
 

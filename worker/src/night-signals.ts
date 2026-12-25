@@ -94,7 +94,12 @@ const channelSchema = z.object({
 });
 const channelsSchema = z.strictObject({
   heart_rate: channelSchema.optional(), hrv: channelSchema.optional(),
-  body_battery: channelSchema.optional(), stress: channelSchema.optional(),
+  body_battery: channelSchema.extend({
+    sleep_intervals_30m: z.object({ occupied: integer.positive(), total: integer.positive() })
+      .describe("Sleep-start half-hours with at least one valid point, including a final partial interval in total. Nominal coverage can be 100% with only two points.")
+      .optional(),
+  }).optional(),
+  stress: channelSchema.optional(),
 });
 const resourcesSchema = z.object({
   r2_get_attempts: integer, r2_list_attempts: integer, stored_bytes: integer, decoded_bytes: integer,
@@ -552,6 +557,7 @@ function finish(channel: Channel, start: number, end: number, hr: boolean, state
   if (channel.quality.gaps) channel.quality_flags.push("observed_gaps");
   if (channel.coverage === null) channel.quality_flags.push("coverage_unknown");
   if (hr && channel.minimum === null) channel.quality_flags.push("minimum_window_not_covered");
+  return times;
 }
 
 function compact(channel: Channel, start: number, end: number, width: number, origin: number) {
@@ -702,8 +708,16 @@ export class NightSignalsTools {
     let nativePoints = 0;
     for (const name of selected) {
       const channel = channels[name]!;
-      finish(channel, start, end, name === "heart_rate", state,
+      const times = finish(channel, start, end, name === "heart_rate", state,
         resolution === "native" ? LIMITS.native - state.resources.returned_points - nativePoints : null);
+      if (name === "body_battery" && times.length) {
+        // Count accepted instants before display alignment or compaction. No evidence is unknown.
+        const width = 30 * 60 * 1000;
+        channels.body_battery!.sleep_intervals_30m = {
+          occupied: new Set(times.map(time => Math.floor((time - start) / width))).size,
+          total: Math.ceil((end - start) / width),
+        };
+      }
       nativePoints += channel.valid_points;
       channel.quality_flags = [...new Set(channel.quality_flags)];
     }
