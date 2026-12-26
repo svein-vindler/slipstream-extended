@@ -87,7 +87,6 @@ jobs:
       GARMIN_PROVIDER: ${{ vars.GARMIN_PROVIDER || 'legacy' }}
       GARMIN_ACCOUNT: ${{ secrets.GARMIN_ACCOUNT }}
       GARMINTOKENS: ${{ (vars.GARMIN_PROVIDER == '' || vars.GARMIN_PROVIDER == 'legacy') && secrets.GARMINTOKENS || '' }}
-      GARMIN_PERSONAL_API_KEY: ${{ vars.GARMIN_PROVIDER == 'personal' && secrets.GARMIN_PERSONAL_API_KEY || '' }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
       R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -117,8 +116,43 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt
+      - name: Select scheduled morning HRV
+        id: morning_hrv
+        env:
+          GARMIN_MORNING_HRV_PROVIDER: ${{ vars.GARMIN_MORNING_HRV_PROVIDER }}
+          ACTIVITY_ONLY: ${{ inputs.latest_activity_only }}
+          NIGHT_ONLY: ${{ inputs.latest_night_only }}
+          INCLUDE_GRANULAR: ${{ inputs.include_granular }}
+        shell: python
+        run: |
+          import os, sys
+
+          e = os.environ
+          choice = e.get("GARMIN_MORNING_HRV_PROVIDER")
+          if not choice:
+              sys.exit(0)
+          error = "Invalid scheduled morning HRV configuration."
+          mornings = ("0 8 * * 1-5", "0 10 * * 0,6")
+          if e["GITHUB_EVENT_NAME"] != "schedule" or e.get("ACTIONS_CRON_EXPRESSION") not in mornings:
+              sys.exit(0)
+
+          # Reject manual options before making the second credential available.
+          flags = ("ACTIVITY_ONLY", "NIGHT_ONLY", "INCLUDE_GRANULAR", "LATEST_R2_ONLY")
+          fields = ("HEALTH_START", "HEALTH_END", "BACKFILL_START_YEAR", "BACKFILL_END_YEAR",
+                    "SYNC_REQUEST_ID", "LATEST_WAKE_DATE", "LATEST_ACTIVITY_ID", "LATEST_EXPECTED_DATE")
+          if (choice != "personal" or e["GARMIN_PROVIDER"] != "legacy"
+                  or any(e.get(k) not in (None, "", "false") for k in flags)
+                  or e.get("LATEST_NEW_ACTIVITY_EXPECTED") not in (None, "", "true")
+                  or any(e.get(k) for k in fields)):
+              sys.exit(error)
+          with open(e["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print('GARMIN_MORNING_SOURCES={"hrv_readings":"personal"}', file=env)
+          with open(e["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print("personal=true", file=output)
       - name: Run the shared bounded refresh pipeline
         env:
+          GARMIN_ACCOUNT: ${{ secrets.GARMIN_ACCOUNT || (steps.morning_hrv.outputs.personal == 'true' && secrets.GARMIN_MORNING_ACCOUNT || '') }}
+          GARMIN_PERSONAL_API_KEY: ${{ (vars.GARMIN_PROVIDER == 'personal' || steps.morning_hrv.outputs.personal == 'true') && secrets.GARMIN_PERSONAL_API_KEY || '' }}
           REFRESH_EVENT: ${{ github.event_name }}
           ACTIVITY_ONLY: ${{ inputs.latest_activity_only }}
           NIGHT_ONLY: ${{ inputs.latest_night_only }}

@@ -117,9 +117,14 @@ connection) or `personal` (Garmin's official Personal API). See the current
 Garmin price, numerical quotas, Connect+ requirements and general history limits
 were not established by those reviewed sources; check Garmin's current terms.
 
-For optional overrides limited to sleep stages, HRV and pulse, see the
-[morning source plan](MORNING_SOURCE_PLAN.md). The supplied workflows keep
-one installation default.
+The installation has one default. With `legacy`, you can optionally use Personal
+for HRV alone in the scheduled morning refresh. Keep `GARMINTOKENS` and add
+`GARMIN_PERSONAL_API_KEY` for the same account. The existing `GARMIN_ACCOUNT`
+secret takes precedence. If absent, use the `GARMIN_MORNING_ACCOUNT` secret
+to bind both connections for this morning option alone.
+Then set the repository variable `GARMIN_MORNING_HRV_PROVIDER` to `personal`.
+Sleep and pulse stay on legacy. Remove the variable to disable the override
+or before changing the default. See the [morning source plan](MORNING_SOURCE_PLAN.md).
 
 Compare features locally without logging in or requesting data:
 
@@ -208,8 +213,9 @@ For GitHub Actions, use your own installation repository's Settings:
    --garmin-provider personal` to verify the configured mode and secret names.
    It does not prove live Garmin coverage or run a sync.
 
-Each workflow receives only the selected Garmin credential and freezes its source
-for that job. Credentials already handed to a running job are not replaced by a
+By default each workflow receives only the selected Garmin credential. The
+optional morning HRV override adds the Personal key only to the scheduled
+refresh execution step. Credentials already handed to a running job are not replaced by a
 later configuration change. Hosted changes are explicit operator steps, not a
 side effect of the local setup command.
 

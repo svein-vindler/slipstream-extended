@@ -41,7 +41,7 @@ def test_personal_installation_check_uses_actual_repo_mode_without_legacy_secret
     assert report["garmin_capabilities"]["activity_detail"] is False
 
 
-def test_all_source_workflows_select_only_the_configured_secret_and_private_account():
+def test_source_workflows_bind_private_account_and_limit_extra_key_to_morning():
     root = Path(__file__).resolve().parents[1]
     names = [
         "activity-backfill",
@@ -57,7 +57,10 @@ def test_all_source_workflows_select_only_the_configured_secret_and_private_acco
         assert "GARMIN_PROVIDER: ${{ vars.GARMIN_PROVIDER || 'legacy' }}" in text
         assert "GARMIN_ACCOUNT: ${{ secrets.GARMIN_ACCOUNT }}" in text
         assert "vars.GARMIN_ACCOUNT" not in text
-        assert "vars.GARMIN_PROVIDER == 'personal' && secrets.GARMIN_PERSONAL_API_KEY" in text
+        personal = "vars.GARMIN_PROVIDER == 'personal'"
+        if name == "refresh":
+            personal = f"({personal} || steps.morning_hrv.outputs.personal == 'true')"
+        assert f"{personal} && secrets.GARMIN_PERSONAL_API_KEY" in text
         assert "vars.GARMIN_PROVIDER == 'legacy') && secrets.GARMINTOKENS" in text
 
 
