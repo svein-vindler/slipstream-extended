@@ -230,9 +230,24 @@ class DailySignalCollector:
         self.days: dict[str, dict[str, Any]] = {}
         self.pending_heart_rate = set()
         self.sleep_pulse_days = set()
+        self._battery_day = None
+
+    def select_battery_curve(self, day, rows, *, provider, connect_identity, selected_identity, timezone):
+        """Opt in before collection, using one already authenticated, same-day adapter reply."""
+        from .battery_curve import prepare
+
+        if self.days or self._battery_day is not None:
+            raise ValueError("Selection must precede collection")
+        signal_key(day)
+        value, self._battery_check = prepare(day, rows, provider, connect_identity, selected_identity, timezone)
+        self._battery_day = day
+        if value is not None:
+            self.days[day] = {"body_battery": value}
 
     def collect(self, day: str, name: str, raw: Any) -> None:
         signal_key(day)
+        if name == "body_battery" and day == self._battery_day:
+            return  # Connect still supplies the daily summary, never a curve fallback.
         self.days.setdefault(day, {})[name] = _channel(day, name, raw)
         if name == "heart_rate":
             if _pending_daily_heart_rate(day, raw):
@@ -285,6 +300,8 @@ class DailySignalCollector:
         counts = {"objects_written": 0, "objects_unchanged": 0, "stored_bytes": 0,
                   "get_attempts": 0, "put_attempts": 0, "preserved_channels": 0,
                   "read_bytes": 0, "write_bytes": 0, "valid_points": 0}
+        if self._battery_day is not None:
+            counts["battery_curve_check"] = dict(self._battery_check)
         records = []
         source_results = []
         for day, incoming in sorted(self.days.items()):
@@ -315,10 +332,18 @@ class DailySignalCollector:
                 incoming = {**incoming, "heart_rate": {**value, "readings": additions}}
             for name, value in incoming.items():
                 previous = channels.get(name, {})
+                if name == "body_battery" and day != self._battery_day and "latest_curve_provider" in previous:
+                    # A return to Connect for an already selected day must also be explicit.
+                    counts["preserved_channels"] += 1
+                    continue
                 if previous.get("status") == "available" and value["status"] != "available":
                     counts["preserved_channels"] += 1
                     continue
-                channels[name] = _preserve_observations(value, previous)
+                if name == "body_battery" and day == self._battery_day:
+                    from .battery_curve import merge
+                    channels[name] = merge(value, previous, self._battery_check["ambiguous_instants"])
+                else:
+                    channels[name] = _preserve_observations(value, previous)
             decoded = json_bytes({"schema_version": 1, "source": "garmin", "date": day,
                                   "channels": channels})
             data = gzip_json(json.loads(decoded))
@@ -329,8 +354,9 @@ class DailySignalCollector:
             else:
                 counts["put_attempts"] += 1
                 from .night_baseline_refresh import publish_source
-                options = {"expected_preimage": previous_bytes} if sleep_pulse else {}
-                publish_source(self.store, signal_key(day), data, "application/json", encoding="gzip", **options)
+                # The complete object was composed from this first read, including confirmed absence.
+                publish_source(self.store, signal_key(day), data, "application/json",
+                               encoding="gzip", expected_preimage=previous_bytes)
                 changed = True
                 counts["write_bytes"] += len(data)
             counts["objects_written" if changed else "objects_unchanged"] += 1
