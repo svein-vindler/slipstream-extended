@@ -131,7 +131,7 @@ def provider_diagnostics(client):
 
 def run(data_dir="data", *, store=None, client=None, now=None, force_reconcile=False,
         request_pause=0.15, base=None, flow_id=None, night_source_checks=False,
-        source_only_night=False):
+        source_only_night=False, battery_plan=None, battery_login=None):
     started = time.perf_counter()
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
@@ -150,12 +150,21 @@ def run(data_dir="data", *, store=None, client=None, now=None, force_reconcile=F
     health_stats = {"sdk_calls": 0, "source_errors": 0, "invalid_dates": 0}
     signals = DailySignalCollector(store)
     activity_window, health_window = windows["activities"], windows["health"]
+    battery = None
+    options = {}
+    if battery_plan is not None:
+        from .night_battery import NightBattery
+
+        if not source_only_night or not night_source_checks:
+            raise ValueError("Night battery requires a scheduled source check.")
+        battery = NightBattery(battery_plan, signals, health_window, client, battery_login)
+        options["battery_reply"] = battery.connect_reply
     with provider_diagnostics(client) as calls:
         activities = garmin.fetch(days_back=activity_window["days_argument"], data_dir=data_dir,
                                   client=client, end_date=activity_window["end"])
         health = garmin_health.fetch(health_window["start"], health_window["end"], client=client,
                                     request_pause=request_pause, diagnostics=health_stats, signal_sink=signals.collect,
-                                    collect_stress=True)
+                                    collect_stress=True, **options)
     # An activity without a UTC start cannot be serialized. Preserve prior data
     # and leave that scope due rather than recording a successful reconciliation.
     activity_complete = all(_valid_activity(activity) for activity in activities)
@@ -172,6 +181,8 @@ def run(data_dir="data", *, store=None, client=None, now=None, force_reconcile=F
     with summary_component_budget(store):
         signal_report = signals.publish(source_checks=night_source_checks,
                                         refresh_references=not source_only_night)
+        if battery:
+            curve = battery.finish(signal_report)
     hashes = {entry["name"]: entry["sha256"] for entry in manifest["files"]}
     ready = {"activities": activity_complete, "health": health_complete}
     checkpoints = 0
@@ -199,6 +210,10 @@ def run(data_dir="data", *, store=None, client=None, now=None, force_reconcile=F
               "signals": signal_report,
               "checkpoints_written": checkpoints,
               "elapsed_ms": round((time.perf_counter() - started) * 1000)}
+    if battery:
+        report["battery_curve"] = curve
+        if curve["partial"]:
+            report["status"] = "partial"
     log_report("refresh_summaries", report)
     return report
 

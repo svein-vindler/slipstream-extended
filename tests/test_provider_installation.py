@@ -58,9 +58,23 @@ def test_source_workflows_bind_private_account_and_limit_extra_key_to_morning():
         assert "GARMIN_ACCOUNT: ${{ secrets.GARMIN_ACCOUNT }}" in text
         assert "vars.GARMIN_ACCOUNT" not in text
         personal = "vars.GARMIN_PROVIDER == 'personal'"
+        scope = text
         if name == "refresh":
-            personal = f"({personal} || steps.morning_hrv.outputs.personal == 'true')"
-        assert f"{personal} && secrets.GARMIN_PERSONAL_API_KEY" in text
+            # Only Personal night curves may join morning HRV in this step. Connect needs no key.
+            before, scope = text.split("      - name: Run the shared bounded refresh pipeline")
+            assert "GARMIN_PERSONAL_API_KEY" not in before
+            scope = scope.split("\n      - ", 1)[0]
+            personal = (
+                f"({personal} || steps.morning_hrv.outputs.personal == 'true' || "
+                "steps.night_battery.outputs.provider == 'personal')"
+            )
+        expected = (
+            "GARMIN_PERSONAL_API_KEY: ${{ "
+            + personal
+            + " && secrets.GARMIN_PERSONAL_API_KEY || '' }}"
+        )
+        assert expected in [line.strip() for line in scope.splitlines()]
+        assert text.count("secrets.GARMIN_PERSONAL_API_KEY") == 1
         assert "vars.GARMIN_PROVIDER == 'legacy') && secrets.GARMINTOKENS" in text
 
 

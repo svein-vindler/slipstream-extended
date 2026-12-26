@@ -217,7 +217,15 @@ def run(
                 or os.environ.get("GITHUB_EVENT_NAME") != "schedule"):
             raise ValueError("Morning source selection requires a scheduled refresh.")
         plan = configured_morning_plan(workflow_context)
-    provider = MeasuredGarmin(login, routed=plan is not None)
+    battery = None
+    if workflow_context is not None and workflow_context.get("GARMIN_NIGHT_BATTERY_PROVIDER"):
+        from .night_battery import configure
+
+        if workflow_context.get("GITHUB_EVENT_NAME") != os.environ.get("GITHUB_EVENT_NAME"):
+            raise ValueError("Unexpected battery trigger.")
+        battery = configure(request, workflow_context, datetime.now(timezone.utc),
+                            scheduled_night=source_only_night)
+    provider = MeasuredGarmin(login, routed=plan is not None or battery is not None)
     began = time.perf_counter()
     report = {"schema_version": 1, "kind": "refresh-diagnostics",
               "correlation_id": request.request_id or str(uuid.uuid4()), "mode": request.mode,
@@ -242,6 +250,8 @@ def run(
             add(request.mode, checked, "checked" if checked and not negative else
                 "not_ready" if checked else "not_checked" if request.repair_only else "failed")
         elif kind == "summary-window-refresh":
+            if "battery_curve" in result:
+                report["battery_curve"] = result["battery_curve"]
             for stream, window in result["windows"].items():
                 checked = window["source_checked"]
                 add(f"{stream}_summary", checked, "checked" if checked else "failed")
@@ -403,9 +413,11 @@ def run(
                         health_end=date.fromisoformat(end), client=provider.get()), storage=False)
                 stage("export_summaries", lambda store: summary_export.publish_derived(str(data), store=store, base=base, flow_id=flow_id))
             else:
+                options = {"battery_plan": battery, "battery_login": provider.get} if battery else {}
                 summaries = stage("refresh_summaries", lambda store: refresh_summaries.run(
-                    str(data), store=store, client=provider.get(), base=base, flow_id=flow_id,
-                    night_source_checks=True, source_only_night=source_only_night))
+                    str(data), store=store, client=provider.get(chosen=battery.legacy if battery else None),
+                    base=base, flow_id=flow_id, night_source_checks=True,
+                    source_only_night=source_only_night, **options))
             stage("recent_health", lambda store: recent_health.run(
                 days=3, store=store, garmin=provider.get(),
                 night_references=not request.backfill and isinstance(summaries.get("signals"), dict),

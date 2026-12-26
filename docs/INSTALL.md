@@ -121,10 +121,20 @@ The installation has one default. With `legacy`, you can optionally use Personal
 for HRV alone in the scheduled morning refresh. Keep `GARMINTOKENS` and add
 `GARMIN_PERSONAL_API_KEY` for the same account. The existing `GARMIN_ACCOUNT`
 secret takes precedence. If absent, use the `GARMIN_MORNING_ACCOUNT` secret
-to bind both connections for this morning option alone.
+to bind both connections for explicitly selected products.
 Then set the repository variable `GARMIN_MORNING_HRV_PROVIDER` to `personal`.
 Sleep and pulse stay on legacy. Remove the variable to disable the override
 or before changing the default. See the [morning source plan](MORNING_SOURCE_PLAN.md).
+
+For the scheduled night job you can separately select the previous day's
+[Body Battery curve](NIGHT_SIGNALS.md#selecting-a-single-body-battery-curve).
+Keep the legacy default, `GARMINTOKENS`, `HEALTH_TIMEZONE=Europe/Oslo` and
+the same account binding described above. Set the repository variable
+`GARMIN_NIGHT_BATTERY_PROVIDER` to `personal` to enable the additional
+Personal key in the refresh step. Set it to `connect` for an explicit
+return using only Connect. Remove it for ordinary collection, which
+preserves previously selected curves. These choices do not rewrite
+history. Change provider only between runs.
 
 Compare features locally without logging in or requesting data:
 
