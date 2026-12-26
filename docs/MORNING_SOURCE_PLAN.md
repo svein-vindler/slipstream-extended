@@ -2,10 +2,21 @@
 
 ## Scheduled refresh
 
-Leave `GARMIN_MORNING_SOURCES` unset to keep the existing single connection
-and error handling. The shipped workflows do not set it and supply only the
-installation's selected credential. Setting a repository variable by itself
-does not enable a second connection.
+In `refresh.yml`, an absent or empty repository variable
+`GARMIN_MORNING_HRV_PROVIDER` preserves the single connection and leaves
+`GARMIN_MORNING_SOURCES` unset. With the legacy default, the exact value
+`personal` selects the fixed map `{"hrv_readings":"personal"}` on weekday
+and weekend mornings. Only the refresh execution step gets the additional
+Personal key. It uses the existing `GARMIN_ACCOUNT` secret first. Only for this
+override, if that secret is absent, `GARMIN_MORNING_ACCOUNT` supplies the
+binding for both connections. Ordinary manual and overnight runs ignore the variable.
+An invalid morning selection, a different default or conflicting inputs
+stop the run. Missing credentials or an invalid account binding stop it
+before storage or login. Each adapter checks the actual account at login
+before supplying data. A failed connection has no automatic fallback.
+See [installation](INSTALL.md) for setup and removal.
+
+## Custom scheduled environments
 
 The scheduled morning entry in `pipeline.refresh --workflow` accepts one
 nonempty JSON object in the job environment. With a legacy default, this
@@ -115,6 +126,8 @@ does not prove complete pulse or reference coverage. Storage, budget, unknown
 write and publication errors still propagate. Standard callers retain their
 existing source-failure behavior.
 
+`tests/test_morning_hrv_workflow.py` runs the selector from `refresh.yml` with
+synthetic runner files and passes the resulting map to the scheduled entry.
 The scheduled entry is covered by `tests/test_morning_provider_config.py`,
 including both default directions, partial results, a resumed job and rejected
 settings. `tests/test_morning_source_plan.py` uses actual `run_morning` and `recent_health`,
