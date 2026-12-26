@@ -181,5 +181,36 @@ A synthetic ordinary refresh measured 63 SDK calls, 66 connectapi calls and two 
 
 A populated synthetic 31-night compact read measured 93 GETs, 31 context LISTs, 10416 processed points and 992 returned bins. Its structured result was 181170 bytes; the component's largest observed wire result was 384245 bytes. Output stays compact under the original limits; denser requests can still require shorter chunks.
 
+### Selecting a single Body Battery curve
+
+The scheduled summary job still uses Connect. There is no new user setting, request or
+fallback. Before collection, an internal caller can explicitly select **one**
+already fetched Body Battery series for one local date with
+`DailySignalCollector.select_battery_curve`. The caller must verify both account
+identities first. This interface checks that they match and accepts only
+`connect` or `personal` for the same Europe/Oslo day. The selection affects
+only the curve. Heart rate, stress and all daily summary fields continue to
+come from the ordinary collector.
+
+For a selected curve, group readings by UTC instant before dropping missing
+values. Equal duplicates count once. A null together with a value, or two
+different values, makes the instant ambiguous. An empty or ambiguous instant
+cannot replace an earlier observation. A single valid correction can replace
+it, including a measured zero. The collection result reports the check as
+`absent`, `empty`, `ambiguous` or `observed` and counts ambiguous instants.
+
+The stored curve distinguishes the latest accepted response
+(`latest_curve_provider`, `latest_curve_sampling`) from each point's
+`source_provider`, `source_sampling` and `source_revision`. Selected revisions
+include provider and sampling. A retained point of uncertain origin keeps its
+known revision and records an unknown provider. Personal interval extrema do
+not establish complete coverage. An ordinary refresh preserves a previously
+selected curve. Returning that date to Connect also requires explicit selection.
+
+Every changed signal object must still match the first read used to compose
+it, including confirmed absence. If another writer published a different
+object in the meantime, the stale update stops before changing the refresh
+queue or the object. The reader interface and storage limits are unchanged.
+
 Current explicit night context is described in [NIGHT_USER_CONTEXT.md](NIGHT_USER_CONTEXT.md). Bounded offline personal reference products are described in [NIGHT_REFERENCE_CURVES.md](NIGHT_REFERENCE_CURVES.md).
 
