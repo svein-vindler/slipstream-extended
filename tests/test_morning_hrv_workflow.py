@@ -23,12 +23,13 @@ KEY = "GARMIN_PERSONAL_API_KEY"
 DISPATCH = "workflow_dispatch"
 
 
-def account(selected, existing, morning_only):
+def account(selected, existing, morning_only, battery=""):
     """Evaluate only the actual account expression's string and boolean operations."""
     before, final = WORKFLOW.read_text().split("      - name: Run the shared bounded refresh pipeline")
     assert "GARMIN_MORNING_ACCOUNT" not in before
     line = final.split("          GARMIN_ACCOUNT: ${{ ")[1].split(" }}")[0]
     for name, value in {
+        "steps.night_battery.outputs.provider": battery,
         "secrets.GARMIN_ACCOUNT": existing,
         "secrets.GARMIN_MORNING_ACCOUNT": morning_only,
         "steps.morning_hrv.outputs.personal": "true" if selected else "",
@@ -38,8 +39,8 @@ def account(selected, existing, morning_only):
     def read(node):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             return node.value
-        if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq):
-            return read(node.left) == read(node.comparators[0])
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
+            return (read(node.left) == read(node.comparators[0])) == isinstance(node.ops[0], ast.Eq)
         if isinstance(node, ast.BoolOp) and len(node.values) == 2:
             a, b = map(read, node.values)
             return (a and b) if isinstance(node.op, ast.And) else (a or b)
@@ -65,7 +66,7 @@ def select(tmp_path, *, event="schedule", cron=WEEKDAY, option="personal", provi
     assert KEY not in before
     assert (
         "          GARMIN_PERSONAL_API_KEY: ${{ (vars.GARMIN_PROVIDER == 'personal' || "
-        "steps.morning_hrv.outputs.personal == 'true') && secrets.GARMIN_PERSONAL_API_KEY || '' }}"
+        "steps.morning_hrv.outputs.personal == 'true' || steps.night_battery.outputs.provider == 'personal') && secrets.GARMIN_PERSONAL_API_KEY || '' }}"
     ) in final
     assert text.count("secrets." + KEY) == 1
     assert text.count(SETTING) == 1

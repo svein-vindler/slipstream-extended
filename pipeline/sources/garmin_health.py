@@ -186,6 +186,7 @@ def fetch(
     diagnostics: dict | None = None,
     signal_sink: Callable[[str, str, Any], None] | None = None,
     collect_stress: bool = False,
+    battery_reply: Callable[[str, str, Any], None] | None = None,
 ) -> list[dict[str, object]]:
     if start > end:
         raise ValueError("health start date cannot be after end date")
@@ -261,11 +262,14 @@ def fetch(
                     "HRV Status": item.get("status"),
                 })
 
-        for item in call(
+        battery = call(
             "Body Battery",
             lambda first=first, last=last: g.get_body_battery(first, last),
             request_pause,
-        ) or []:
+        )
+        if battery_reply is not None:
+            battery_reply(first, last, battery)
+        for item in battery or []:
             if not isinstance(item, dict):
                 continue
             if signal_sink is not None and start.isoformat() <= str(_date_of(item) or "") <= end.isoformat():

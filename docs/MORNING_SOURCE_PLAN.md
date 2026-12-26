@@ -7,7 +7,8 @@ In `refresh.yml`, an absent or empty repository variable
 `GARMIN_MORNING_SOURCES` unset. With the legacy default, the exact value
 `personal` selects the fixed map `{"hrv_readings":"personal"}` on weekday
 and weekend mornings. Only the refresh execution step gets the additional
-Personal key. It uses the existing `GARMIN_ACCOUNT` secret first. Only for this
+Personal key. It uses the existing `GARMIN_ACCOUNT` secret first. For an explicitly selected
+morning or [night curve](NIGHT_SIGNALS.md#selecting-a-single-body-battery-curve)
 override, if that secret is absent, `GARMIN_MORNING_ACCOUNT` supplies the
 binding for both connections. Ordinary manual and overnight runs ignore the variable.
 An invalid morning selection, a different default or conflicting inputs

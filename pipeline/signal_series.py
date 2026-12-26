@@ -231,6 +231,22 @@ class DailySignalCollector:
         self.pending_heart_rate = set()
         self.sleep_pulse_days = set()
         self._battery_day = None
+        self._bound_battery = None
+
+    def bind_battery_day(self, day):
+        """Freeze the first canonical read before selecting or reusing a scheduled curve."""
+        if self.days or self._bound_battery is not None:
+            raise ValueError("Battery day already bound")
+        channels, data = self._previous(day)
+        self._bound_battery = (day, data)
+        return channels.get("body_battery")
+
+    def verified_battery_channel(self):
+        day, expected = self._bound_battery
+        channels, data = self._previous(day)
+        if day != self._battery_day or data != expected:
+            raise R2ReadBoundaryError("source_changed")
+        return channels.get("body_battery")
 
     def select_battery_curve(self, day, rows, *, provider, connect_identity, selected_identity, timezone):
         """Opt in before collection, using one already authenticated, same-day adapter reply."""
@@ -315,6 +331,9 @@ class DailySignalCollector:
                     continue
             counts["get_attempts"] += 1
             channels, previous_bytes = self._previous(day)
+            if self._bound_battery is not None and self._bound_battery[0] == day:
+                if self._bound_battery[1] != previous_bytes:
+                    raise R2ReadBoundaryError("source_changed")
             counts["read_bytes"] += len(previous_bytes or b"")
             if source_checks and incoming.get("heart_rate", {}).get("status") == "invalid_response":
                 source_results.append({"date": day, "status": "invalid_response"})
@@ -360,6 +379,8 @@ class DailySignalCollector:
                 changed = True
                 counts["write_bytes"] += len(data)
             counts["objects_written" if changed else "objects_unchanged"] += 1
+            if self._bound_battery is not None and day == self._battery_day:
+                self._bound_battery = (day, data)
             counts["stored_bytes"] += len(data)
             counts["valid_points"] += sum(len(channel["readings"]) for channel in channels.values())
             if source_checks and "heart_rate" in incoming:
