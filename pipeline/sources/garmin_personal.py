@@ -90,6 +90,7 @@ class PersonalGarmin:
         self._account = expected_account
         self._token = None
         self._ready = False
+        self._night_battery = False
         self._daily_cache = {}
         self._auth_attempted = False
         self._failure = None
@@ -244,8 +245,21 @@ class PersonalGarmin:
                     raise ValueError("JSON number exceeds finite source range")
                 return number
 
+            def unique_object(pairs):
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("Duplicate JSON key")
+                    result[key] = value
+                return result
+
+            strict = self._night_battery and path in (
+                "/userprofile-service/userprofile/settings",
+                "/wellness-service/wellness/bodyBattery/reports/daily",
+            )
             return json.loads(
                 body.decode("utf-8"),
+                object_pairs_hook=unique_object if strict else None,
                 parse_constant=invalid_constant,
                 parse_float=finite_float,
                 parse_int=finite_integer,
@@ -723,7 +737,11 @@ class PersonalGarmin:
                 return rows if sortorder == "desc" else list(reversed(rows))
         self._fail("budget_exhausted")
 
-    def verify_account(self):
-        """Validate the selected account without requesting fitness payloads."""
+    def verify_account(self, *, night_battery=False):
+        """The scheduled curve must validate identity strictly from the first reply."""
+        if night_battery:
+            if self._auth_attempted or self._ready:
+                self._fail("schema_unverified")
+            self._night_battery = True
         self._ensure()
         return self.account_identity

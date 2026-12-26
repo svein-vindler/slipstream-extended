@@ -3,7 +3,7 @@
 The normal summary collector now preserves heart-rate and Body Battery curves
 already returned by its reviewed Garmin reads. It stores additive, dated objects
 under `health/signals/v1/YYYY/MM/YYYY-MM-DD.json` (gzip is supported). This adds
-no HR or Body Battery provider calls. Detailed HRV retains the original
+no HR or Body Battery provider calls by default. Detailed HRV retains the original
 source timestamp, selected field, unit and time basis. Existing objects and
 analyses are retained; this feature does not initiate historical collection.
 
@@ -175,7 +175,7 @@ With no accepted points the field is absent. Missing or rejected input gives no 
 For example, two points at sleep start and six hours later in an eight-hour night give nominal
 `coverage` of 100% but occupy only 2 of 16 intervals. Neither measure proves continuous recording.
 
-Body Battery uses the already fetched ordinary summary source. Stress collection uses one strictly bounded GET for each of at most two latest eligible source dates in an ordinary refresh. The exact fitness endpoint and parameters are allowlisted; retries, redirects and generic SDK routes remain blocked. No new schedule or historical backfill is introduced. An unavailable response preserves valid previously stored observations.
+By default Body Battery uses the already fetched ordinary summary source. Stress collection uses one strictly bounded GET for each of at most two latest eligible source dates in an ordinary refresh. The exact fitness endpoint and parameters are allowlisted; retries, redirects and generic SDK routes remain blocked. No new schedule or historical backfill is introduced. An unavailable response preserves valid previously stored observations.
 
 A synthetic ordinary refresh measured 63 SDK calls, 66 connectapi calls and two separately guarded fitness HTTP GETs, with no auth call. The two tiny stress replies totalled 215 bytes. Within that recorded synthetic fixture, signal storage grew from 4146 to 4385 compressed bytes (239 bytes); ordinary refresh storage counts stayed at 26 GET / 0 HEAD / 3 LIST / 24 PUT. The fixture builder also stores synthetic sleep/HRV/index objects, for 30 GET / 2 HEAD / 5 LIST / 30 PUT overall, with 10928 versus 11167 uploaded bytes. These invented payloads do not establish live availability or cost. Repeating identical input avoids signal PUTs.
 
@@ -183,14 +183,21 @@ A populated synthetic 31-night compact read measured 93 GETs, 31 context LISTs, 
 
 ### Selecting a single Body Battery curve
 
-The scheduled summary job still uses Connect. There is no new user setting, request or
-fallback. Before collection, an internal caller can explicitly select **one**
-already fetched Body Battery series for one local date with
-`DailySignalCollector.select_battery_curve`. The caller must verify both account
-identities first. This interface checks that they match and accepts only
-`connect` or `personal` for the same Europe/Oslo day. The selection affects
-only the curve. Heart rate, stress and all daily summary fields continue to
-come from the ordinary collector.
+Only the scheduled 03:15 Europe/Oslo refresh can select a curve. Leave
+`GARMIN_NIGHT_BATTERY_PROVIDER` unset or empty for ordinary collection.
+With the legacy default, set the repository variable to exactly `personal`
+or `connect`. The job freezes the previous local calendar date at start,
+including across clock changes, and requires it in the ordinary health window.
+Morning, manual and historical workflows do not select a curve.
+Conflicting inputs, account mismatches and invalid selected replies stop
+the selection. There is no automatic fallback.
+
+Personal adds authentication, account verification and one single-day
+Body Battery request with 288 chunks. Explicit Connect return uses the
+ordinary range response and needs no Personal key. Connect still supplies
+the daily fields, pulse, stress and other dates. The existing
+`DailySignalCollector.select_battery_curve` checks the chosen date and
+identity before retaining points.
 
 For a selected curve, group readings by UTC instant before dropping missing
 values. Equal duplicates count once. A null together with a value, or two
@@ -206,6 +213,22 @@ include provider and sampling. A retained point of uncertain origin keeps its
 known revision and records an unknown provider. Personal interval extrema do
 not establish complete coverage. An ordinary refresh preserves a previously
 selected curve. Returning that date to Connect also requires explicit selection.
+
+A private `battery_curve` diagnostic records the day, provider, status,
+ambiguous count, partial flag, reuse and separate Personal request counts.
+Missing, empty, ambiguous and partially retained results make the refresh
+partial. Even a successful observation leaves full coverage unknown.
+The ordinary health summary check only attests the summary.
+
+After signal publication, the job checks the exact stored signal bytes.
+It creates and reads back one bounded private check under
+`refresh/checks/v1/night-battery/<run_id>.json`. A resumed run checks the
+same account, provider, local date, result and stored channel by digest.
+That check also preserves an empty outcome. A mismatch stops the run.
+Reuse skips the optional Personal requests. Ordinary summary calls still
+run. A new run can collect a correction. A stop before the check is
+committed leaves no proof of a completed check. The extra reads and write
+use existing limits.
 
 Every changed signal object must still match the first read used to compose
 it, including confirmed absence. If another writer published a different
