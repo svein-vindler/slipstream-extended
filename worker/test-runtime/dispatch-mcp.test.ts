@@ -1046,6 +1046,85 @@ for (const protocol of ["2025-03-26", "2026-07-28"]) {
   });
 }
 
+// The job can already have failed when the first successful run GET arrives.
+// Its request receipt exists but login failed before the data report was written.
+for (const protocol of ["2025-03-26", "2026-07-28"]) {
+  it.each(["failed", "exhausted", "late_receipt", "success", "wrong_sha", "rerun", "missing_attempt", "missing_receipt",
+    "changed_receipt", "wrong_date", "busy", "unknown"] as const)(
+    `failed activity candidate: %s through ${protocol}`, async variant => {
+      let posts = 0, replay = false;
+      provider = async (input, init) => {
+        if (init?.method === "POST") return Response.json({ workflow_run_id: ++posts === 1 ? 55 : 66 });
+        const id = Number(String(input).split("/").at(-1));
+        const old = id === 55;
+        if (old && replay && variant === "unknown") return new Response(null, { status: 503 });
+        const finished = old && !(replay && variant === "busy");
+        return Response.json({ id, event: "workflow_dispatch", path: ".github/workflows/refresh.yml",
+          repository: { full_name: "synthetic/slipstream" }, head_repository: { full_name: "synthetic/slipstream" },
+          head_branch: "main", head_sha: (replay && variant === "wrong_sha" ? "b" : "a").repeat(40),
+          status: finished ? "completed" : "in_progress",
+          conclusion: finished ? (replay && variant === "success" ? "success" : "failure") : null,
+          run_attempt: replay && variant === "missing_attempt" ? undefined : replay && variant === "rerun" ? 2 : 1,
+          created_at: new Date(NOW).toISOString(), updated_at: new Date(Date.now()).toISOString(),
+          html_url: `https://github.com/synthetic/slipstream/actions/runs/${id}` });
+      };
+      const args = { expected_date: DAY, new_activity_expected: true };
+      startupOnAck = variant !== "late_receipt";
+      const first = await call("sync_latest_activity", args, protocol);
+      const id = first.request_id;
+      expect(first).toMatchObject({ dispatch_status: { state: "candidate", duplicate_guard_held: true } });
+      if (variant === "late_receipt") {
+        expect((await coordinator.dispatchOperation(id))?.startup_receipt).toBeNull();
+        vi.mocked(Date.now).mockReturnValue(NOW + 2 * 60 * 60_000 + 1);
+        await writeStartup(id, 55);
+        startupOnAck = true;
+        const held = await call("sync_latest_activity", args, protocol);
+        expect(held.dispatch_status.duplicate_guard_held).toBe(true);
+        expect(counts.github_post).toBe(1);
+      }
+      expect((await coordinator.dispatchOperation(id))?.startup_receipt?.run_id).toBe(55);
+      if (variant === "exhausted") {
+        for (let i = 0; i < 2; i++) await call("refresh_status", { request_id: id }, protocol);
+        await call("refresh_status", { request_id: id, terminal_inspection: true }, protocol);
+        expect(await coordinator.dispatchOperation(id)).toMatchObject({ terminal_inspection_used: true,
+          dispatch_state: "candidate", owner_released_at: null });
+        expect(await coordinator.freshJob(id)).toMatchObject({ polls: 3 });
+      }
+      const polls = (await coordinator.freshJob(id))!.polls;
+      vi.mocked(Date.now).mockReturnValue(NOW + (variant === "exhausted" ? 10 * 60_000 : 3 * 60 * 60_000));
+      await evictDurableObject(coordinator);
+      const key = `refresh/requests/${id}.json`;
+      if (variant === "missing_receipt") await env.SLIPSTREAM_DATA.delete(key);
+      if (variant === "changed_receipt" || variant === "wrong_date") {
+        const other = syntheticStartupReceipt((await coordinator.dispatchOperation(id))!, 55);
+        if (variant === "changed_receipt") other.source.source_sha = "b".repeat(40);
+        else other.request.date = "2026-10-13";
+        await env.SLIPSTREAM_DATA.put(key, JSON.stringify(other));
+      }
+      replay = true;
+      const before = { ...counts };
+      const next = await call("sync_latest_activity", args, protocol);
+      const expected = variant === "failed" || variant === "exhausted" || variant === "late_receipt";
+      expect(await coordinator.freshJob(id)).toMatchObject({ polls, state: expected ? "failed" : "active" });
+      expect((await coordinator.dispatchOperation(id))?.owner_released_at !== null).toBe(expected);
+      expect(counts.github_post - before.github_post).toBe(expected ? 1 : 0);
+      expect(counts.github_get - before.github_get).toBeLessThanOrEqual(expected ? 2 : 1);
+      expect(counts.r2_control_get - before.r2_control_get).toBe(expected ? 2 : 1);
+      expect((await coordinator.dispatchOperation(id))?.terminal_inspection_used).toBe(
+        variant === "exhausted" ? true : undefined);
+      expect(next.data_ready).toBe(false);
+      if (expected) {
+        expect(next.request_id).not.toBe(id);
+        expect(await coordinator.dispatchOperation(id)).toMatchObject({ dispatch_state: "verified_terminal",
+          last_observation: { conclusion: "failure" } });
+        const cached = await call("refresh_status", { request_id: id }, protocol);
+        expect(cached).toMatchObject({ terminal: true, data_ready: false });
+      } else {
+        expect(next.dispatch_status.duplicate_guard_held).toBe(true);
+      }
+    });
+}
+
 // Drive authenticated MCP + coordinator through the requested ordinary poll count.
 async function expiredActiveActivity(protocol: string, kind: "activity" | "night" = "activity",
   polls: 1 | 2 | 3 = 3, expiredAt = NOW + 3 * 86_400_000) {
