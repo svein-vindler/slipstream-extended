@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from botocore.exceptions import ClientError
@@ -87,6 +89,65 @@ def _limit(value: int | None, env_name: str, default: int) -> int:
     return resolved
 
 
+# One managed CLI owns the process. A separate ContextVar would let an
+# unexpected thread create a fresh write allowance without the reservation.
+_serial_lock = threading.Lock()
+_serial = None
+
+
+@dataclass
+class _SerialBudget:
+    root: R2Store
+    prefix: str
+    reserve_bytes: int
+    pid: int
+    thread: threading.Thread
+    writes: int = 0
+    write_bytes: int = 0
+
+    def check(self, store):
+        if (self is not _serial or self.pid != os.getpid()
+                or self.thread is not threading.current_thread()
+                or self.root.bucket != store.bucket
+                or self.root._initial_inventory is not store._initial_inventory):
+            raise R2BudgetError("Invalid serial write scope")
+
+    def limit_reason(self, store, attempts, size):
+        self.check(store)
+        inventory = self.root._initial_inventory
+        if store is not self.root:
+            attempts += 1
+            size += self.reserve_bytes
+        if self.writes + attempts > self.root.max_writes_per_run:
+            return "write_attempt_limit"
+        if self.write_bytes + size > self.root.max_write_bytes_per_run:
+            return "write_byte_limit"
+        if inventory["objects"] + self.writes + attempts > self.root.max_bucket_objects:
+            return "bucket_object_limit"
+        if inventory["bytes"] + self.write_bytes + size > self.root.max_bucket_bytes:
+            return "bucket_byte_limit"
+        return None
+
+
+@contextmanager
+def serial_writes(root, *, prefix, reserve_bytes):
+    """One fresh store for owner metadata. Other stores share its run limits."""
+    global _serial
+    if not _serial_lock.acquire(blocking=False):
+        raise R2BudgetError("Serial writes already active")
+    try:
+        if (root._serial is not None or root._bucket_budget != _BucketBudget()
+                or not prefix or reserve_bytes <= 0):
+            raise R2BudgetError("Invalid serial write scope")
+        _serial = root._serial = _SerialBudget(
+            root, prefix, reserve_bytes, os.getpid(), threading.current_thread()
+        )
+        yield
+    finally:
+        _serial = None
+        _serial_lock.release()
+
+
 class R2Store:
     def __init__(
         self,
@@ -131,7 +192,13 @@ class R2Store:
             "R2_MAX_WRITE_BYTES_PER_RUN",
             DEFAULT_MAX_WRITE_BYTES_PER_RUN,
         )
-        self._bucket_budget = _BucketBudget()
+        self._serial = _serial
+        # Keep product-specific accounting (including any stage reservations)
+        # local to its original family. The serial guard charges all families.
+        self._bucket_budget = _BucketBudget(
+            inventory=self._serial.root._initial_inventory if self._serial else None
+        )
+        self._check_scope()
         self._writes = 0
         self.last_write_revision: str | None = None
         self._write_bytes = 0
@@ -141,9 +208,20 @@ class R2Store:
         self.timings_ms = {"get": 0.0, "head": 0.0, "list": 0.0, "put": 0.0, "inventory": 0.0}
         self.bounded_read_bytes = 0  # Application-consumed bytes, including overflow checks.
 
+    def _check_scope(self):
+        if self._serial is not _serial:
+            raise R2BudgetError("Inactive serial write scope")
+        if self._serial is not None:
+            self._serial.check(self)
+
     @property
     def remaining_write_attempts(self) -> int:
-        return max(0, self.max_writes_per_run - self._writes)
+        self._check_scope()
+        left = self.max_writes_per_run - self._writes
+        if self._serial is not None:
+            root = self._serial.root
+            left = min(left, root.max_writes_per_run - self._serial.writes - int(self is not root))
+        return max(0, left)
 
     def can_write_group(self, *, attempts: int, byte_count: int) -> bool:
         """Conservative serial admission, not a new allowance or reservation.
@@ -153,10 +231,13 @@ class R2Store:
         """
         if type(attempts) is not int or attempts < 0 or type(byte_count) is not int or byte_count < 0:
             raise ValueError("Invalid write group")
+        self._check_scope()
         if self._writes + attempts > self.max_writes_per_run or self._write_bytes + byte_count > self.max_write_bytes_per_run:
             return False
         if self._initial_inventory is None:
             self._bucket_budget.inventory = self.inventory()
+        if self._serial is not None and self._serial.limit_reason(self, attempts, byte_count):
+            return False
         return (self._initial_inventory["objects"] + self._bucket_budget.writes + attempts <= self.max_bucket_objects
                 and self._initial_inventory["bytes"] + self._bucket_budget.write_bytes + byte_count <= self.max_bucket_bytes)
 
@@ -176,6 +257,7 @@ class R2Store:
         must construct a new root store, so it inventories current storage.
         Overwrites and uncertain failed PUTs remain charged in full.
         """
+        self._check_scope()
         store = R2Store(
             client=self.client, bucket=self.bucket,
             max_bucket_bytes=self.max_bucket_bytes,
@@ -525,9 +607,20 @@ class R2Store:
         encoding: str | None = None, if_absent: bool = False,
         if_match: str | None = None, return_receipt: bool = False,
     ) -> bool | R2WriteReceipt:
+        self._check_scope()
+        if self._serial is not None:
+            if key.startswith(self._serial.prefix) != (self is self._serial.root):
+                raise R2BudgetError("Reserved write scope")
         self._check_write_budget(data)
+        if self._serial is not None:
+            reason = self._serial.limit_reason(self, 1, len(data))
+            if reason:
+                raise R2BudgetError("Serial write budget exhausted", reason=reason)
         # Reserve before transmission: a timeout may follow a committed PUT.
         # Neither a later stage nor a caught retry can reclaim that capacity.
+        if self._serial is not None:
+            self._serial.writes += 1
+            self._serial.write_bytes += len(data)
         self._writes += 1
         self._write_bytes += len(data)
         self._bucket_budget.writes += 1

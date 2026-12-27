@@ -292,4 +292,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from .connect_entry import launch
+
+    raise SystemExit(launch("actions_receipt", main))

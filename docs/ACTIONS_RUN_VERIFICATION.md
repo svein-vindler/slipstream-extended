@@ -191,6 +191,17 @@ receipt/audit entry modules and documentation as one source change. No stored
 data schema, historical analysis, credential, deployment, schedule or security
 configuration needs a migration or data rollback.
 
+## Managed Connect jobs
+
+With [managed storage](MANAGED_CONNECT.md), the receipt still describes the
+inner data command. Check the outer Actions conclusion separately. A failed
+session close makes a successful command fail the job and preserves an
+earlier nonzero command exit. A partial result may already have stored
+independent Personal data. A failure before entry may have no data receipt.
+Do not infer a safe retry, successful follow-up, or a fresh product from
+either the session message or the exit alone. An R2-only activity repair
+uses no session key and acquires no session claim.
+
 ## Primary references
 
 - [GitHub schedule events and timezone behavior](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)

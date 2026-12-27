@@ -1,0 +1,51 @@
+name: Set up private Connect storage
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Confirm an existing initial copy or provision one time
+        type: choice
+        required: true
+        default: confirm
+        options:
+          - confirm
+          - provision
+
+permissions:
+  contents: read
+
+concurrency:
+  group: garmin-sync
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  setup:
+    if: github.ref == 'refs/heads/main' && vars.SLIPSTREAM_CONNECT_MODE == 'migrating' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r requirements.txt
+      - name: Verify private session storage without contacting Garmin
+        env:
+          SLIPSTREAM_CONNECT_MODE: ${{ vars.SLIPSTREAM_CONNECT_MODE }}
+          SLIPSTREAM_SESSION_ACTION: ${{ inputs.action }}
+          SLIPSTREAM_CONNECT_KEY: ${{ secrets.SLIPSTREAM_CONNECT_KEY }}
+          GARMIN_PROVIDER: ${{ vars.GARMIN_PROVIDER || 'legacy' }}
+          GARMIN_ACCOUNT: ${{ secrets.GARMIN_ACCOUNT }}
+          SLIPSTREAM_CONNECT_ACCOUNT: ${{ github.ref == 'refs/heads/main' && vars.SLIPSTREAM_CONNECT_MODE == 'migrating' && secrets.GARMIN_MORNING_ACCOUNT || '' }}
+          GARMINTOKENS: ${{ secrets.GARMINTOKENS }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: slipstream-data
+          R2_MAX_WRITES_PER_RUN: "2"
+          R2_MAX_WRITE_BYTES_PER_RUN: "4000000"
+        run: python -m pipeline.connect_entry

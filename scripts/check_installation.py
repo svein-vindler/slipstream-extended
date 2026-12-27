@@ -77,8 +77,9 @@ def check(*, online=False, repo=None, worker_url=None, bucket="slipstream-data",
              "Sign in with the project-local Wrangler and confirm the intended account.", "2-enable-and-create-cloudflare-r2")
         if repo:
             selected_provider = None
+            session_mode = ""
             def repository_provider():
-                nonlocal selected_provider
+                nonlocal selected_provider, session_mode
                 value = json.loads(execute(["gh", "api", f"repos/{repo}/actions/variables"], cwd=root))
                 values = value.get("variables") if isinstance(value, dict) else None
                 if not isinstance(values, list):
@@ -89,6 +90,13 @@ def check(*, online=False, repo=None, worker_url=None, bucket="slipstream-data",
                     raise ValueError("Conflicting repository Garmin source settings.")
                 mode = modes[0] if modes else "legacy"
                 capabilities(mode)
+                configured = [row.get("value") for row in values
+                              if isinstance(row, dict) and row.get("name") == "SLIPSTREAM_CONNECT_MODE"]
+                if len(configured) > 1:
+                    return False
+                session_mode = configured[0] if configured else ""
+                if session_mode not in ("", "managed") or (session_mode and mode != "legacy"):
+                    return False
                 if garmin_provider is not None and mode != garmin_provider:
                     return False
                 selected_provider = mode
@@ -99,7 +107,14 @@ def check(*, online=False, repo=None, worker_url=None, bucket="slipstream-data",
                 value = json.loads(execute(["gh", "api", f"repos/{repo}/actions/secrets", "--jq", "[.secrets[].name]"], cwd=root))
                 if selected_provider is None:
                     return False
-                source_secrets = ({"GARMIN_PERSONAL_API_KEY", "GARMIN_ACCOUNT"} if selected_provider == "personal" else {"GARMINTOKENS"})
+                if session_mode == "managed":
+                    if not {"GARMIN_ACCOUNT", "GARMIN_MORNING_ACCOUNT"}.intersection(value):
+                        return False
+                    source_secrets = {"SLIPSTREAM_CONNECT_KEY"}
+                else:
+                    if "SLIPSTREAM_CONNECT_KEY" in value:
+                        return False
+                    source_secrets = ({"GARMIN_PERSONAL_API_KEY", "GARMIN_ACCOUNT"} if selected_provider == "personal" else {"GARMINTOKENS"})
                 return source_secrets | {"CLOUDFLARE_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"} <= set(value)
             step("github_secrets", github_secrets,
                  "Add the selected Garmin connection secrets and documented restricted R2 credentials.", "4-choose-the-garmin-connection")
@@ -149,7 +164,10 @@ def check(*, online=False, repo=None, worker_url=None, bucket="slipstream-data",
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pipeline.output_privacy import SafeArgumentParser, safe_cli  # noqa: E402 - standalone script import root
+from pipeline.output_privacy import (  # noqa: E402 - standalone script import root
+    SafeArgumentParser,
+    safe_cli,
+)
 
 
 @safe_cli
