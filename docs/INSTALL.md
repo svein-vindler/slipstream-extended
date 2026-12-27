@@ -108,6 +108,16 @@ Do not use a full-account Cloudflare token or commit these values.
 
 ## 4. Choose the Garmin connection
 
+### Optional managed Connect storage
+
+The legacy setup instructions below describe the initial static credential.
+To share confirmed renewals across hosted jobs, follow the
+[managed session guide](MANAGED_CONNECT.md) after initial installation.
+In managed mode the seven supported jobs use the encrypted session in private
+R2. The original `GARMINTOKENS` secret is only an input during migration.
+Keep local history and any separate diagnostics on independent credentials.
+
+
 Existing installations continue using `legacy` when `GARMIN_PROVIDER` is unset.
 A new installation can choose `legacy` (the existing community Garmin Connect
 connection) or `personal` (Garmin's official Personal API). See the current

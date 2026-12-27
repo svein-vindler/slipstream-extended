@@ -37,7 +37,6 @@ jobs:
       ACTIONS_CRON_EXPRESSION: ${{ github.event.schedule }}
       GARMIN_PROVIDER: ${{ vars.GARMIN_PROVIDER || 'legacy' }}
       GARMIN_ACCOUNT: ${{ secrets.GARMIN_ACCOUNT }}
-      GARMINTOKENS: ${{ (vars.GARMIN_PROVIDER == '' || vars.GARMIN_PROVIDER == 'legacy') && secrets.GARMINTOKENS || '' }}
       GARMIN_PERSONAL_API_KEY: ${{ vars.GARMIN_PROVIDER == 'personal' && secrets.GARMIN_PERSONAL_API_KEY || '' }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -59,6 +58,11 @@ jobs:
       - run: pip install -r requirements.txt
       - name: Check recent activities or refresh one explicit activity
         shell: bash
+        env:
+          SLIPSTREAM_CONNECT_MODE: ${{ vars.SLIPSTREAM_CONNECT_MODE || (secrets.SLIPSTREAM_CONNECT_KEY != '' && 'locked' || '') }}
+          GARMINTOKENS: ${{ vars.SLIPSTREAM_CONNECT_MODE == '' && secrets.SLIPSTREAM_CONNECT_KEY == '' && (vars.GARMIN_PROVIDER == '' || vars.GARMIN_PROVIDER == 'legacy') && secrets.GARMINTOKENS || '' }}
+          SLIPSTREAM_CONNECT_KEY: ${{ github.ref == 'refs/heads/main' && vars.SLIPSTREAM_CONNECT_MODE == 'managed' && secrets.SLIPSTREAM_CONNECT_KEY || '' }}
+          SLIPSTREAM_CONNECT_ACCOUNT: ${{ github.ref == 'refs/heads/main' && vars.SLIPSTREAM_CONNECT_MODE == 'managed' && secrets.GARMIN_MORNING_ACCOUNT || '' }}
         run: |
           args=(--lookback-days "$LOOKBACK_DAYS" --max-activities 50)
           if [[ -n "$ACTIVITY_ID" ]]; then

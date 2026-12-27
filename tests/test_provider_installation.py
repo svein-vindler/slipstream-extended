@@ -82,3 +82,24 @@ def test_private_local_provider_metadata_is_ignored():
     root = Path(__file__).resolve().parents[1]
     text = (root / ".gitignore").read_text()
     assert ".garmin-provider.local.json*" in text
+
+
+def test_managed_installation_needs_the_key_and_binding_not_a_static_copy(tmp_path,monkeypatch):
+    monkeypatch.setattr("scripts.check_installation.shutil.which",lambda name:name)
+    monkeypatch.setattr("scripts.check_installation.importlib.util.find_spec",lambda name:True)
+    def probe(mode,names):
+        def execute(args, **kwargs):
+            target=" ".join(args)
+            if target.endswith("actions/variables"):
+                return json.dumps({"variables":[{"name":"SLIPSTREAM_CONNECT_MODE","value":mode}]}).encode()
+            if "actions/secrets" in target:
+                return json.dumps(["CLOUDFLARE_ACCOUNT_ID","R2_ACCESS_KEY_ID","R2_SECRET_ACCESS_KEY",*names]).encode()
+            return b'{"state":"active"}'
+        value=check(root=tmp_path,online=True,repo="sample/project",execute=execute)
+        return next(x for x in value["checks"] if x["step"]=="github_secrets")["status"]=="passed"
+    assert probe("managed",["SLIPSTREAM_CONNECT_KEY","GARMIN_MORNING_ACCOUNT"])
+    assert probe("managed",["SLIPSTREAM_CONNECT_KEY","GARMIN_ACCOUNT"])
+    assert not probe("managed",["GARMINTOKENS"])
+    assert not probe("managed",["SLIPSTREAM_CONNECT_KEY"])
+    assert not probe("migrating",["GARMINTOKENS","SLIPSTREAM_CONNECT_KEY"])
+    assert not probe("",["SLIPSTREAM_CONNECT_KEY","GARMINTOKENS"])

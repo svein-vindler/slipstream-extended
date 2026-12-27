@@ -320,4 +320,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    from .connect_entry import launch
+
+    raise SystemExit(launch("activity_backfill", main))

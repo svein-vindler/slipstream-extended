@@ -56,7 +56,14 @@ def test_morning_binding_cannot_override_account_or_leak_to_other_jobs(selected)
     assert account(selected, "", "") == ""
     for workflow in WORKFLOW.parent.glob("*.yml"):
         if workflow != WORKFLOW:
-            assert "GARMIN_MORNING_ACCOUNT" not in workflow.read_text(encoding="utf-8")
+            text = workflow.read_text(encoding="utf-8")
+            for line in text.splitlines():
+                if "GARMIN_MORNING_ACCOUNT" in line:
+                    mode = "migrating" if workflow.name == "connect-session-setup.yml" else "managed"
+                    assert line == (
+                        "          SLIPSTREAM_CONNECT_ACCOUNT: ${{ github.ref == 'refs/heads/main' && "
+                        f"vars.SLIPSTREAM_CONNECT_MODE == '{mode}' && secrets.GARMIN_MORNING_ACCOUNT || '' }}}}"
+                    )
 
 
 def select(tmp_path, *, event="schedule", cron=WEEKDAY, option="personal", provider="legacy",

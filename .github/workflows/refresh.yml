@@ -86,7 +86,6 @@ jobs:
       ACTIONS_CRON_EXPRESSION: ${{ github.event.schedule }}
       GARMIN_PROVIDER: ${{ vars.GARMIN_PROVIDER || 'legacy' }}
       GARMIN_ACCOUNT: ${{ secrets.GARMIN_ACCOUNT }}
-      GARMINTOKENS: ${{ (vars.GARMIN_PROVIDER == '' || vars.GARMIN_PROVIDER == 'legacy') && secrets.GARMINTOKENS || '' }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
       R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -183,6 +182,10 @@ jobs:
               print("personal=true", file=output)
       - name: Run the shared bounded refresh pipeline
         env:
+          SLIPSTREAM_CONNECT_MODE: ${{ vars.SLIPSTREAM_CONNECT_MODE || (secrets.SLIPSTREAM_CONNECT_KEY != '' && 'locked' || '') }}
+          GARMINTOKENS: ${{ vars.SLIPSTREAM_CONNECT_MODE == '' && secrets.SLIPSTREAM_CONNECT_KEY == '' && (vars.GARMIN_PROVIDER == '' || vars.GARMIN_PROVIDER == 'legacy') && secrets.GARMINTOKENS || '' }}
+          SLIPSTREAM_CONNECT_KEY: ${{ github.ref == 'refs/heads/main' && vars.SLIPSTREAM_CONNECT_MODE == 'managed' && github.event.inputs.latest_r2_only != 'true' && secrets.SLIPSTREAM_CONNECT_KEY || '' }}
+          SLIPSTREAM_CONNECT_ACCOUNT: ${{ github.ref == 'refs/heads/main' && vars.SLIPSTREAM_CONNECT_MODE == 'managed' && secrets.GARMIN_MORNING_ACCOUNT || '' }}
           GARMIN_ACCOUNT: ${{ secrets.GARMIN_ACCOUNT || ((steps.morning_hrv.outputs.personal == 'true' || steps.night_battery.outputs.provider != '') && secrets.GARMIN_MORNING_ACCOUNT || '') }}
           GARMIN_PERSONAL_API_KEY: ${{ (vars.GARMIN_PROVIDER == 'personal' || steps.morning_hrv.outputs.personal == 'true' || steps.night_battery.outputs.provider == 'personal') && secrets.GARMIN_PERSONAL_API_KEY || '' }}
           REFRESH_EVENT: ${{ github.event_name }}

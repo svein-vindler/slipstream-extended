@@ -18,7 +18,6 @@ jobs:
     env:
       GARMIN_PROVIDER: ${{ vars.GARMIN_PROVIDER || 'legacy' }}
       GARMIN_ACCOUNT: ${{ secrets.GARMIN_ACCOUNT }}
-      GARMINTOKENS: ${{ (vars.GARMIN_PROVIDER == '' || vars.GARMIN_PROVIDER == 'legacy') && secrets.GARMINTOKENS || '' }}
       GARMIN_PERSONAL_API_KEY: ${{ vars.GARMIN_PROVIDER == 'personal' && secrets.GARMIN_PERSONAL_API_KEY || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -28,4 +27,7 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt
       - name: Check only the selected connection
+        env:
+          SLIPSTREAM_CONNECT_MODE: ${{ vars.SLIPSTREAM_CONNECT_MODE || (secrets.SLIPSTREAM_CONNECT_KEY != '' && 'locked' || '') }}
+          GARMINTOKENS: ${{ vars.SLIPSTREAM_CONNECT_MODE == '' && secrets.SLIPSTREAM_CONNECT_KEY == '' && (vars.GARMIN_PROVIDER == '' || vars.GARMIN_PROVIDER == 'legacy') && secrets.GARMINTOKENS || '' }}
         run: python -m pipeline.provider_check
