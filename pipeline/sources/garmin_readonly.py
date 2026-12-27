@@ -317,8 +317,11 @@ class ReadOnlyGarmin:
     """Expose only explicitly reviewed reads, with no runtime opt-out flag."""
     __slots__ = ("__daily_hrv", "__readiness", "__sdk", "__stress", "__track_provider")
 
-    def __init__(self, sdk, *, track_provider=False):
+    def __init__(self, sdk, *, track_provider=False, _stream_guard=None):
         self.__readiness, self.__stress, self.__daily_hrv = _install_transport_policy(sdk)
+        if _stream_guard is not None:
+            self.__readiness = _stream_guard(self.__readiness)
+            self.__stress = _stream_guard(self.__stress)
         self.__sdk = sdk
         self.__track_provider = bool(track_provider)
 

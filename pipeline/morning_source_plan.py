@@ -87,12 +87,18 @@ def configured_morning_plan(env: Mapping[str, str]) -> MorningSourcePlan | None:
         other = "personal" if default.provider == "legacy" else "legacy"
         target = dict(env)
         target.pop("GARMIN_PROVIDER_FILE", None)
+        target.pop("GARMIN_CONNECT_SESSION", None)
         target.update(GARMIN_PROVIDER=other, GARMIN_ACCOUNT=default.account)
         alternate = selection(target)
     plan = morning_plan(default, overrides, alternate=alternate)
     selected = {route.provider for route in plan.routes if route.supported}
     for choice in plan._selections:
         if choice.provider in selected:
+            if choice.managed:
+                from .sources.owner_adapter import require_owner
+
+                require_owner(choice.account)
+                continue
             name = choice.credential_name
             value, path = env.get(name), env.get(name + "_FILE")
             if (bool(value) == bool(path) or type(value or path) is not str

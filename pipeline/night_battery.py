@@ -89,10 +89,17 @@ def configure(request, env, now, *, scheduled_night, dispatch=False):
     )
     validate_account(env.get("GARMIN_ACCOUNT"))
     legacy = selection(env)
-    legacy.credential()
+    if legacy.managed:
+        from .sources.owner_adapter import require_owner
+
+        require_owner(legacy.account)
+    else:
+        legacy.credential()
     personal = None
     if choice == "personal":
-        personal = selection({**env, "GARMIN_PROVIDER": "personal"})
+        target = {**env, "GARMIN_PROVIDER": "personal"}
+        target.pop("GARMIN_CONNECT_SESSION", None)
+        personal = selection(target)
         personal.credential()
     day = now.astimezone(ZoneInfo(ZONE)).date() - timedelta(days=1)
     return Plan(day.isoformat(), request.run_id, legacy, personal)

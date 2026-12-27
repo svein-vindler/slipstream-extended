@@ -19,12 +19,28 @@ from ..schema import (
 )
 
 
+def _new_connect():
+    from garminconnect import Garmin
+
+    return Garmin()
+
+
 def _login(*, env=None, chosen=None, identity_diagnostic=False):
     # Freeze the choice once; only the selected credential source is read.
     from .provider_config import ProviderSelection, selection
+    if chosen is not None and env is not None and (
+        "GARMIN_CONNECT_SESSION" in env or getattr(chosen, "managed", False)
+    ):
+        raise ValueError("Choose one source for the managed selection.")
     chosen = selection(os.environ if env is None else env) if chosen is None else chosen
     if not isinstance(chosen, ProviderSelection) or chosen.provider not in {"legacy", "personal"}:
         raise ValueError("Invalid Garmin provider selection.")
+    if chosen.managed:
+        if identity_diagnostic:
+            raise ValueError("Managed Connect cannot run provider diagnostics.")
+        from .owner_adapter import managed_login
+
+        return managed_login(chosen.account)
     credential = chosen.credential()
     if chosen.provider == "personal":
         from .garmin_personal import PersonalGarmin
@@ -66,6 +82,7 @@ def _history_login(chosen, install, install_auth):
 
     if (
         not isinstance(chosen, ProviderSelection)
+        or chosen.managed
         or chosen.provider != "legacy"
         or not chosen.account
     ):
