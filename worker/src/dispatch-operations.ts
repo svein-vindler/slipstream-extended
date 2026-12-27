@@ -74,6 +74,16 @@ export type DispatchOperation = DispatchIdentity & {
 };
 const TARGETED_OBSERVATION_TTL_MS = 2 * 60 * 60_000;
 
+// A login failure can precede both the first run observation and the activity
+// report. A stored receipt admits a bounded recheck, never release on its own.
+export function isReceiptActivity(op: DispatchOperation): boolean {
+  const d = op.descriptor;
+  return op.origin === "targeted_activity" && op.dispatch_state === "candidate"
+    && op.verified_binding === null && op.startup_receipt != null
+    && op.candidate_run_id === op.startup_receipt.run_id
+    && d?.mode === "activity" && !d.repair_only && d.new_expected && d.date !== null;
+}
+
 function isStartupCandidate(op: DispatchOperation, runId: number | null, requestedAt: unknown, admittedAt: number): boolean {
   return op.dispatch_state === "candidate" && op.descriptor !== null
     && op.startup_receipt === null && op.candidate_run_id !== null && op.candidate_run_id === runId
@@ -114,7 +124,9 @@ const operationSchema = z.strictObject({ operation_id: z.uuid(), owner_key: z.st
   .refine(value => !value.overlap_reconcile_used || value.origin !== "general"
     && value.startup_receipt != null && value.verified_binding != null)
   .refine(value => value.read_claim?.intent !== "overlap_reconcile" || value.overlap_reconcile_used === true
-    || value.read_claim.startup_check === true)
+    || value.read_claim.startup_check === true
+    || isReceiptActivity(value) && value.read_claim.run_get_limit === 1
+      && !value.read_claim.report_used && !value.read_claim.diagnostics_used)
   .refine(value => !value.startup_receipt || receiptMatches(value, value.descriptor, value.startup_receipt)
     && value.candidate_run_id === value.startup_receipt.run_id
     && (!value.verified_binding || value.verified_binding.source_sha === value.startup_receipt.source.source_sha))
@@ -382,8 +394,9 @@ export class DispatchOperations {
         }
         const verifiedActive = op.dispatch_state === "verified_active" && op.startup_receipt !== null
           && op.verified_binding !== null && op.verified_binding.run_id === op.candidate_run_id;
+        const receiptActivity = isReceiptActivity(op) && (job.polls === 3 || nowMs >= job.expires_at);
         if (!Number.isInteger(job.polls) || job.polls < (startupCheck ? 0 : 1) || job.polls > 3
-          || !actorKey || actorKey.length > 128 || !startupCheck && !verifiedActive
+          || !actorKey || actorKey.length > 128 || !startupCheck && !verifiedActive && !receiptActivity
           || typeof requestedAt !== "number" || !Number.isSafeInteger(requestedAt) || requestedAt < 0
           || !Number.isSafeInteger(job.expires_at) || !originalTimeProven || nowMs < admittedAt
           || !validRequest || job.scope !== originalScope || !descriptorMatches
@@ -405,7 +418,7 @@ export class DispatchOperations {
           retryAfterMs: budget.retryAfterMs, reason: budget.reason };
         for (const key of keys) if (!reserveStatus(key, nowMs, 25_000)) throw new Error("Overlap admission changed.");
         // Backward-compatible historical marker, not a permanent one-shot gate.
-        if (!startupCheck) op.overlap_reconcile_used = true;
+        if (verifiedActive) op.overlap_reconcile_used = true;
       } else if (intent === "terminal_inspection") {
         if (job.polls !== 3 && !startupCheck || op.terminal_inspection_used || !actorKey || actorKey.length > 128
           || !op.descriptor || op.descriptor.scope !== job.scope || op.descriptor.mode !== job.kind
@@ -526,7 +539,12 @@ export class DispatchOperations {
         && parsed.data.conclusion === "startup_failure" && parsed.data.binding?.correlation_source === "direct_ack"
         && op.dispatch_state === "candidate" && op.startup_receipt === null && op.read_claim.startup_check
         && op.read_claim.receipt_used && op.read_claim.run_gets_used === 2;
-      if (parsed.success && parsed.data.binding && op.descriptor && (op.startup_receipt || startupFailure)) {
+      const receiptRecheck = op.read_claim.intent === "overlap_reconcile"
+        && !op.read_claim.startup_check && isReceiptActivity(op);
+      if (parsed.success && parsed.data.binding && op.descriptor && (op.startup_receipt || startupFailure)
+        && (!receiptRecheck || op.read_claim.receipt_used && op.read_claim.run_gets_used === 1
+          && parsed.data.status === "completed" && parsed.data.conclusion === "failure"
+          && parsed.data.binding.correlation_source === "request_receipt")) {
         const observed = parsed.data, binding = observed.binding!;
         const matches = (startupFailure || binding.source_sha === op.startup_receipt?.source.source_sha)
           && observed.run_id === op.candidate_run_id && binding.run_id === observed.run_id

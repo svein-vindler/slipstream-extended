@@ -80,6 +80,21 @@ it does not establish a particular complete, fresh activity/night package.
   release or legacy adoption. The existing poll count and daily debit remain.
   An expired ordinary claim gets one run GET. A pre-runner check gets the two
   GitHub reads described above.
+- A dated request for a new activity may have a matching startup receipt but no
+  activity report if login failed before discovery. After three polls or expiry,
+  a new explicit sync request can recheck this candidate through the existing
+  overlap budget. With a stored receipt this uses one receipt read and one exact
+  run GET. The coordinator checks the original admission, scope, owner, revision
+  and run ID. The receipt must match again, including workflow, repository,
+  source commit and requested coverage. Only a completed first attempt with
+  conclusion `failure` can close this candidate without a report. A missing
+  receipt cannot prove a post-start failure. The separate pre-runner proof
+  below still applies when no receipt was ever recorded. Repairs and night
+  requests do not qualify for this exception.
+  The failed job stays failed. No source check, successful import or data
+  readiness is inferred. Admission for the new request still runs normally,
+  with the existing cooldowns, duplicate checks and budgets. No poll or
+  manual inspection is refunded.
 - A new explicit `sync_latest_activity` or `sync_latest_night` request can
   reconcile at most one old blocker before ordinary admission, including an old
   active job for the same scope. This is not a background poll or an automatic

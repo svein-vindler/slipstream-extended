@@ -1,6 +1,6 @@
 import { dispatchJobNeverStarted, getDispatchRun, type RefreshConfig, type RefreshRun } from "./github";
 import { dispatchReadEvidenceSchema, type DispatchClaim, type DispatchIdentity, type DispatchOperation,
-  type DispatchReadEvidence, type DispatchReadKind } from "./dispatch-operations";
+  isReceiptActivity, type DispatchReadEvidence, type DispatchReadKind } from "./dispatch-operations";
 import { latestActivityReportSchema } from "./latest-activity-report";
 import { refreshReportSchema } from "./refresh-report";
 import { latestNightReportSchema, activityRepairReportSchema, pipelineDiagnosticsSchema,
@@ -74,7 +74,13 @@ export class DispatchReader {
           // No report/diagnostics reads or data-readiness inference in this lane.
           const lifecycleOnly = intent === "overlap_reconcile"
             && current.dispatch_state === "verified_active" && current.verified_binding !== null;
-          let covered = observed.run.status !== "completed" || lifecycleOnly;
+          const receiptRecheck = intent === "overlap_reconcile" && !claimed.claim.startup_check
+            && isReceiptActivity(claimed.operation) && isReceiptActivity(current);
+          // A first attempt can fail after publishing startup but before login.
+          // Only settle its lifecycle. Never infer that Garmin was checked.
+          let covered = receiptRecheck
+            ? observed.run.status === "completed" && observed.run.conclusion === "failure" && observed.runAttempt === 1
+            : observed.run.status !== "completed" || lifecycleOnly;
           if (!covered) {
             const raw = await take("report") ? await this.read([`refresh/reports/${observed.run.id}.json`]) : {};
             const diagnostics = await take("diagnostics") ? pipelineDiagnosticsSchema.safeParse(
