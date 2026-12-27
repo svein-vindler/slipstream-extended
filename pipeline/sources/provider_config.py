@@ -58,11 +58,25 @@ class ProviderSelection:
     _value: str | None = field(default=None, repr=False)
     _file: str | None = field(default=None, repr=False)
 
+    managed: bool = field(default=False, kw_only=True)
+
+    def __post_init__(self):
+        if type(self.managed) is not bool:
+            raise ValueError("Invalid Garmin session selection.")
+        if self.managed:
+            if self.provider != "legacy" or self._value is not None or self._file is not None:
+                raise ValueError("Managed Connect cannot combine credential sources.")
+            validate_account(self.account)
+
     @property
     def credential_name(self) -> str:
+        if self.managed:
+            raise ValueError("Managed Connect has no static credential.")
         return "GARMINTOKENS" if self.provider == "legacy" else "GARMIN_PERSONAL_API_KEY"
 
     def credential(self) -> str:
+        if self.managed:
+            raise ValueError("Managed Connect has no static credential.")
         value = self._value
         if value and self._file:
             raise ValueError("Set only one selected Garmin credential source.")
@@ -87,6 +101,13 @@ class ProviderSelection:
 
 
 def selection(env: Mapping[str, str]) -> ProviderSelection:
+    managed = "GARMIN_CONNECT_SESSION" in env
+    if managed:
+        if env["GARMIN_CONNECT_SESSION"] != "managed":
+            raise ValueError("Unknown GARMIN_CONNECT_SESSION mode.")
+        if "GARMINTOKENS" in env or "GARMINTOKENS_FILE" in env:
+            raise ValueError("Managed Connect cannot combine credential sources.")
+        validate_account(env.get("GARMIN_ACCOUNT"))
     settings = (
         _settings_file(env["GARMIN_PROVIDER_FILE"]) if env.get("GARMIN_PROVIDER_FILE") else {}
     )
@@ -103,4 +124,4 @@ def selection(env: Mapping[str, str]) -> ProviderSelection:
     if provider == "personal" and not account:
         raise ValueError("GARMIN_ACCOUNT binding is required before using Personal API.")
     name = "GARMINTOKENS" if provider == "legacy" else "GARMIN_PERSONAL_API_KEY"
-    return ProviderSelection(provider, account, env.get(name), env.get(name + "_FILE"))
+    return ProviderSelection(provider, account, env.get(name), env.get(name + "_FILE"), managed=managed)

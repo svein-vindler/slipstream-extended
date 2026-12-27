@@ -37,6 +37,8 @@ class LazyGarmin:
         if login is _login:
             from .sources.provider_config import selection
             chosen = selection(os.environ)
+            if chosen.managed:
+                raise ValueError("Managed Connect is unavailable for local bootstrap.")
             self._login = lambda: login(chosen=chosen)
             self._provider = chosen.provider
         else:

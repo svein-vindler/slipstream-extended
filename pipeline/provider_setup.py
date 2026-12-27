@@ -9,6 +9,8 @@ from .sources.provider_config import selection
 
 def prepare_switch(provider, env, *, session=None, new_install=False):
     capabilities(provider)  # Validate the closed choice before credentials or HTTP.
+    if "GARMIN_CONNECT_SESSION" in env:
+        raise ValueError("Connect session mode is unavailable for provider setup.")
     if new_install:
         if (
             provider != "personal"
