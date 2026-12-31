@@ -4,13 +4,19 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: Confirm an existing initial copy or provision one time
+        description: Provision, change a key, or verify storage
         type: choice
         required: true
         default: confirm
         options:
           - confirm
           - provision
+          - rotate
+          - verify-rotation
+      rotation_run:
+        description: Exact setup run ID for verify-rotation only
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -37,11 +43,13 @@ jobs:
         env:
           SLIPSTREAM_CONNECT_MODE: ${{ vars.SLIPSTREAM_CONNECT_MODE }}
           SLIPSTREAM_SESSION_ACTION: ${{ inputs.action }}
+          SLIPSTREAM_ROTATION_RUN: ${{ inputs.rotation_run }}
+          SLIPSTREAM_CONNECT_NEXT_KEY: ${{ inputs.action == 'rotate' && secrets.SLIPSTREAM_CONNECT_NEXT_KEY || '' }}
           SLIPSTREAM_CONNECT_KEY: ${{ secrets.SLIPSTREAM_CONNECT_KEY }}
           GARMIN_PROVIDER: ${{ vars.GARMIN_PROVIDER || 'legacy' }}
           GARMIN_ACCOUNT: ${{ secrets.GARMIN_ACCOUNT }}
           SLIPSTREAM_CONNECT_ACCOUNT: ${{ github.ref == 'refs/heads/main' && vars.SLIPSTREAM_CONNECT_MODE == 'migrating' && secrets.GARMIN_MORNING_ACCOUNT || '' }}
-          GARMINTOKENS: ${{ secrets.GARMINTOKENS }}
+          GARMINTOKENS: ${{ (inputs.action == 'provision' || inputs.action == 'confirm') && secrets.GARMINTOKENS || '' }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}

@@ -18,8 +18,8 @@ code can run inside this process. Keep the key, session, client, account and
 provider responses out of logs, artifacts and external job inputs.
 
 Explicit Personal routes for morning HRV and the night battery curve keep
-their own key and matching account. Provider diagnostics, local bootstrap and
-archive authentication cannot borrow this session.
+their own key and matching account. Diagnostics and static local bootstrap
+cannot borrow this session. Dated archive access requires its own binding.
 
 ## Private storage and setup
 
@@ -39,6 +39,43 @@ independent processes.
   blocks reuse of that slot, including after rollback of the head alone.
   Retain all claims. The limit is 8,192 jobs. Restoring or deleting the whole
   history defeats this protection. There is no automatic reset.
+
+## Sharing with a dated collector
+
+Upgrade all readers and the rollback build before using either new operation.
+Older builds reject the extended job history. Drain old runs and prevent reruns.
+Keep hosted jobs and the archive serialized even with the shared claim check.
+
+The trusted host can call `history_collect.managed_date_phase` inside one
+date child. Supply the authenticated account, repository ID, protected key,
+original handoff and the controller's SHA-256 of the exact dated intent.
+Never pass a session or key on the command line. This opt-in API leaves the
+static CLI unchanged. A managed host must exclude static credentials.
+Each dated intent, including a separate empty-result check, uses one slot
+under a distinct history ID. A replay cannot stand in for a successful read.
+Require both the original data receipt and a matching `SESSION.json` with
+the same intent digest and data exit. Keep the existing date, identity,
+HTTP and reload limits. Budget inventory, claims, renewals, final writes
+and readbacks across all children before launching.
+
+## Changing the storage key
+
+Keep all data jobs stopped and set the mode to `migrating`. Retain the
+existing key until the change is confirmed. Set a fresh, independently
+protected Fernet key in `SLIPSTREAM_CONNECT_NEXT_KEY`. Run setup once on
+main with `rotate`. It checks the current ready state and takes the next
+numbered slot. This slot counts toward the 8,192 limit and serves as the
+new encrypted installation marker. The conditional head write retains the
+session and ordered job history. Only the most recent rotation marker is
+read after a change. Keep all previous objects.
+
+After confirmed success, install the new key as `SLIPSTREAM_CONNECT_KEY`.
+Run `verify-rotation` with the exact rotation run ID as `rotation_run`.
+Verify the main revision, first attempt, executed step and successful
+exit for both runs. Confirm the same rotation from the archive host and
+remove the temporary secret before resuming managed access. Neither
+operation calls Garmin. On any ambiguity stop, preserve the evidence and
+reconcile read-only. Never retry a change or fall back to a stale key.
 
 ## Renewal and failures
 
