@@ -30,6 +30,136 @@ class ReloadAck(BaseException):
     pass
 
 
+def _check_profile(value, identity):
+    profiles = [value[k] for k in ("userProfilePK", "userProfilePk") if k in value]
+    if not profiles or any(p != identity or type(p) is not int for p in profiles):
+        raise Stop("profile_binding")
+
+
+class _DatedSession:
+    """One dated SDK client, subordinate to the host's exclusive history claim."""
+
+    def __init__(self, account):
+        self.account = account
+        self.owner = None
+        self.pending = False
+        self.verified = False
+
+    def stop(self):
+        if self.owner is not None:
+            from contextlib import suppress
+
+            owner, self.owner = self.owner, None
+            with suppress(Exception):
+                owner.stop()
+
+    def check(self):
+        from .sources.history_owner import require_history_owner
+
+        if require_history_owner(self.account) is not self.owner:
+            raise Stop("account_binding")
+
+    def attach(self, owner, client):
+        from garminconnect.client import Client
+
+        from .sources.owner_adapter import _TOKEN, _session
+
+        self.owner, self.client = owner, client
+        self.check()
+        if (
+            type(client) is not Client
+            or client._tokenstore_path is not None
+            or client._di_token_url != _TOKEN
+        ):
+            raise Stop("sdk_version")
+        data = _session(owner.current())
+        self.image = json.dumps(
+            {k: data[k] for k in ("di_token", "di_refresh_token", "di_client_id")}
+        )
+        return self.image
+
+    def confirm(self):
+        from .sources.owner_adapter import _session
+
+        self.check()
+        if self.client.dumps() != self.image or (
+            not self.pending and _session(self.owner.current()) != _session(self.image)
+        ):
+            raise Stop("account_binding")
+        self.check()
+
+    def before(self, request, auth):
+        from .sources.owner_adapter import _PROFILE, _TOKEN, _accepted, _session
+
+        self.confirm()
+        data = _session(self.image)
+        if auth:
+            # A later rotation would require a second profile, outside this date's slots.
+            if (
+                self.pending
+                or self.verified
+                or request.url != _TOKEN
+                or parse_qs(request.body)
+                != {
+                    "grant_type": ["refresh_token"],
+                    "client_id": [data["di_client_id"]],
+                    "refresh_token": [data["di_refresh_token"]],
+                }
+            ):
+                raise Stop("request_rejected")
+            if not _accepted(self.owner.begin()):
+                raise Stop("account_binding")
+            self.check()
+        elif (not self.verified and urlsplit(request.url).path != _PROFILE) or request.headers.get(
+            "Authorization"
+        ) != "Bearer " + data["di_token"]:
+            raise Stop("account_binding")
+
+    def after(self, request, response, identity):
+        from .sources.owner_adapter import _PROFILE, _SETTINGS, _TOKEN, _accepted, _object, _session
+
+        if request.url == _TOKEN:
+            self.check()
+            result = _object(response)
+            old = _session(self.image)
+            client_id = old["di_client_id"]
+            issued_for = self.client._extract_client_id_from_jwt(result["access_token"])
+            if result.get("client_id", client_id) != client_id or issued_for not in (None, client_id):
+                raise Stop("account_binding")
+            image = json.dumps(
+                {
+                    "di_token": result["access_token"],
+                    "di_refresh_token": result.get("refresh_token", old["di_refresh_token"]),
+                    "di_client_id": client_id,
+                }
+            )
+            _session(image)
+            if not _accepted(self.owner.stage(image)):
+                raise Stop("account_binding")
+            self.image, self.pending = image, True
+            self.check()
+            return
+        self.confirm()
+        path = urlsplit(request.url).path
+        if path == _PROFILE:
+            # The physical guard already checked profileId. Reject ambiguous JSON too.
+            if _object(response).get("displayName") != self.account:
+                raise Stop("account_binding")
+            if self.pending:
+                if not _accepted(self.owner.commit()):
+                    raise Stop("account_binding")
+                self.pending = False
+                self.confirm()
+            self.verified = True
+        elif path == _SETTINGS:
+            if type(_object(response).get("userData")) is not dict:
+                raise Stop("settings_unverified")
+        elif response.status_code == 200:
+            # Check the original bounded JSON before the SDK can collapse duplicate
+            # keys or transform the payload. A bodyless 204 remains unresolved.
+            _check_profile(_object(response), identity)
+
+
 class HistorySource:
     def __init__(self, plan, intent, folder, *, chosen=None, clock=None):
         self.plan, self.intent, self.folder = plan, intent, folder
@@ -50,6 +180,7 @@ class HistorySource:
         self.last = None
         self.started = self.clock.monotonic()
         self.client = None
+        self._dated = None
         self.sessions = []
         self.current = None
         self.captured = {}
@@ -97,6 +228,11 @@ class HistorySource:
             self.folder.parent / "CANCEL"
         ).exists() or self.clock.monotonic() - self.started >= self.intent.get("max_seconds", 899):
             raise Stop("cancelled_or_deadline")
+
+    def _before_send(self):
+        self.checkpoint()
+        if self.clock.monotonic() - self.started + 30 >= self.intent.get("max_seconds", 899):
+            raise Stop("date_deadline")
 
     def _session(self):
         import requests
@@ -255,9 +391,11 @@ class HistorySource:
                 raise Stop("http_budget")
             if self.last is not None:
                 self._sleep(max(0, 1.5 - (self.clock.monotonic() - self.last)))
-            self.checkpoint()
-            if self.clock.monotonic() - self.started + 30 >= self.intent.get("max_seconds", 899):
-                raise Stop("date_deadline")
+            self._before_send()
+            if self._dated is not None:
+                self._dated.before(request, auth)
+                # A durable reservation can itself consume the remaining margin.
+                self._before_send()
             self.last = self.clock.monotonic()
             self.http_count += 1
             sent_at = self.clock.now()
@@ -446,13 +584,40 @@ class HistorySource:
             if self.failed:
                 raise self.failure
             try:
-                return bounded(request, **kwargs)
+                try:
+                    response = bounded(request, **kwargs)
+                except ReloadAck:
+                    if self._dated is not None:
+                        self._dated.confirm()
+                    raise
+                if self._dated is not None:
+                    self._dated.after(request, response, self.identity)
+                return response
             except ReloadAck:
                 raise
             except BaseException as error:
                 self.failed = True
                 self.failure = error
-                raise
+                if self._dated is None:
+                    raise
+                if (
+                    not self._dated.verified
+                    or not isinstance(error, Stop)
+                    or error.category
+                    in (
+                        "denied",
+                        "account_binding",
+                        "profile_binding",
+                        "request_rejected",
+                        "duplicate_identity_auth",
+                        "settings_unverified",
+                    )
+                ):
+                    self._dated.stop()
+                if not isinstance(error, Exception):
+                    raise
+                self.failure = Stop("account_binding")
+            raise self.failure
 
         session.send = guarded
         self.sessions.append(session)
@@ -475,9 +640,44 @@ class HistorySource:
 
             if version("garminconnect") != CURRENT_SDK_VERSION:
                 raise Stop("sdk_version")
-            self.client = _history_login(self.chosen, self._install, self._install_auth)
+            if not self.chosen.managed:
+                self.client = _history_login(self.chosen, self._install, self._install_auth)
+                return
+            if CURRENT_SDK_VERSION != "0.3.22":
+                raise Stop("sdk_version")
+            self._dated = _DatedSession(self.chosen.account)
+            try:
+                client = _history_login(
+                    self.chosen, self._install, self._install_auth, dated=self
+                )
+                self._dated.confirm()
+                if not self._dated.verified or self._dated.pending:
+                    raise Stop("account_binding")
+                self.client = client
+                return
+            except Stop as error:
+                self.failure = error
+            except Exception:  # noqa: BLE001 - no SDK or owner exception text across the boundary
+                self.failure = Stop("account_binding")
+            self.failed = True
+            self._dated.stop()
+            raise self.failure
 
     def read(self, stream):
+        if not self.chosen.managed:
+            return self._read(stream)
+        try:
+            return self._read(stream)
+        except Stop as error:
+            if self._dated is not None and error.category == "profile_binding":
+                self._dated.stop()
+            self.failure = error
+        except Exception:  # noqa: BLE001 - do not propagate provider details or retry
+            self.failure = Stop("failed")
+        self.failed = True
+        raise self.failure
+
+    def _read(self, stream):
         if (
             stream not in self.intent.get("streams", ["hr", "hrv"])
             or self.reads.get(stream, 0) >= 2
@@ -495,9 +695,7 @@ class HistorySource:
         if status == 204:
             value = None
         if value is not None and self.chosen.provider == "legacy":
-            profiles = [value[k] for k in ("userProfilePK", "userProfilePk") if k in value]
-            if not profiles or any(p != self.identity or type(p) is not int for p in profiles):
-                raise Stop("profile_binding")
+            _check_profile(value, self.identity)
         prepared = (
             prepare(stream, self.intent["date"], value, wire=body) if value is not None else None
         )

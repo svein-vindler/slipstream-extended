@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
 import threading
 from collections.abc import Callable
 from functools import wraps
@@ -13,11 +15,14 @@ from botocore.exceptions import ClientError
 from cryptography.fernet import Fernet
 
 from .r2_store import R2Store, missing_object, serial_writes
+from .sources.history_owner import bind_history_owner
 from .sources.owner_adapter import _decode, _session, bind_owner
 from .sources.provider_config import validate_account
 
 LIMIT = 2_000_000
 MEDIA = "application/octet-stream"
+_HISTORY = "history-archive"
+_ROTATION = "session-key-change"
 JOBS = frozenset(
     (
         "refresh",
@@ -29,6 +34,16 @@ JOBS = frozenset(
         "granular-pilot",
     )
 )
+
+
+def _valid_job(run, job):
+    if job == _HISTORY:
+        return re.fullmatch("history:[0-9a-f]{64}", run) is not None
+    return (
+        (job in JOBS or job == _ROTATION)
+        and re.fullmatch("[1-9][0-9]{0,18}", run) is not None
+        and int(run) < 2**63
+    )
 
 
 class Held(RuntimeError):
@@ -109,15 +124,13 @@ class _Hub:
         return item
 
     def _ready(self):
-        seed = self._open("provision", self._get(self.marker))
         item = self._get(self.head)
         state = self._open("head", item)
         _need(
-            type(seed) is str
-            and len(seed) == 32
-            and type(state) is dict
+            type(state) is dict
             and set(state) == {"phase", "current", "jobs", "seed"}
-            and state["seed"] == seed
+            and type(state["seed"]) is str
+            and len(state["seed"]) == 32
             and state["phase"] == "ready"
         )
         _session(state["current"])
@@ -125,15 +138,18 @@ class _Hub:
         _need(
             type(jobs) is dict
             and len(jobs) <= 8192
-            and all(
-                k.isascii()
-                and k.isdecimal()
-                and str(int(k)) == k
-                and 0 < int(k) < 2**63
-                and v in JOBS
-                for k, v in jobs.items()
-            )
+            and all(_valid_job(k, v) for k, v in jobs.items())
         )
+        # The append-only job order is the order of numbered claim slots.
+        # A rotation's claim doubles as the provision marker under the new key.
+        for seq, (run, job) in enumerate(reversed(jobs.items())):
+            if job == _ROTATION:
+                number = len(jobs) - seq
+                marker = self._get(self.prefix + f"claim/{number:05d}")
+                _need(self._open("rotation", marker) == [number, run, state["seed"]])
+                break
+        else:
+            _need(self._open("provision", self._get(self.marker)) == state["seed"])
         return item, state
 
     def claim(self, run, job):
@@ -175,6 +191,43 @@ def confirm(*, account: str, key: bytes, repo: int, raw: str) -> None:
     _, state = hub._ready()
     _need(not state["jobs"] and _session(state["current"]) == expected)
     hub._absent(hub.prefix + "claim/00001")
+
+
+@_neutral
+def rotate(*, account: str, key: bytes, new_key: bytes, repo: int, run: int) -> None:
+    """Move a ready session under a fresh key without exporting the decrypted session."""
+    _need(type(run) is int and 0 < run < 2**63)
+    hub = _Hub(account, key, repo)
+    new_box = Fernet(new_key)
+    _need(type(new_key) is bytes and len(new_key) == 44)
+    _need(base64.urlsafe_b64decode(key) != base64.urlsafe_b64decode(new_key))
+    item, state = hub._ready()
+    jobs = state["jobs"]
+    _need(str(run) not in jobs and len(jobs) < 8192)
+    number = len(jobs) + 1
+    jobs[str(run)] = _ROTATION
+    hub.box = new_box
+    head = hub._seal("head", state)
+    _need(len(head) <= LIMIT)
+    hub._admit(2)
+    # Compete for the same create-only slot as both data routes. Only the
+    # conditional head replacement changes which key can open the session.
+    marker = hub._seal("rotation", [number, str(run), state["seed"]])
+    hub._write(hub.prefix + f"claim/{number:05d}", marker)
+    hub._write(hub.head, head, item.revision)
+    _need(hub._ready()[1] == state)
+
+
+@_neutral
+def verify_rotation(*, account: str, key: bytes, repo: int, run: int) -> None:
+    """Confirm exactly the named setup run before any subsequent job starts."""
+    _need(type(run) is int and 0 < run < 2**63)
+    hub = _Hub(account, key, repo)
+    item, state = hub._ready()
+    jobs = state["jobs"]
+    _need(jobs and next(reversed(jobs.items())) == (str(run), _ROTATION))
+    hub._absent(hub.prefix + f"claim/{len(jobs) + 1:05d}")
+    _need(hub._get(hub.head) == item)
 
 
 class _Owner:
@@ -261,12 +314,24 @@ def execute(
         return _run(hub, run, job, entry)
 
 
+@_neutral
+def execute_history(
+    *, account: str, key: bytes, repo: int, binding: str, entry: Callable[[], int]
+) -> tuple[str, int | None]:
+    """Claim one immutable dated intent, distinct from any hosted run ID."""
+    _need(type(binding) is str and re.fullmatch("[0-9a-f]{64}", binding) and callable(entry))
+    hub = _Hub(account, key, repo)
+    with serial_writes(hub.store, prefix="private-session/", reserve_bytes=LIMIT):
+        return _run(hub, "history:" + binding, _HISTORY, entry)
+
+
 def _run(hub, run, job, entry):
     owner = hub.claim(run, job)
     if owner is None:
         return "prior", None
     try:
-        with bind_owner(owner):
+        bind = bind_history_owner if job == _HISTORY else bind_owner
+        with bind(owner):
             code = entry()
         _need(type(code) is int)
         try:

@@ -144,17 +144,26 @@ def launch(module: str, main: Callable) -> int:
 
 
 def setup() -> int:
-    """One-time setup and read-only confirmation. Never call Garmin."""
+    """One-time setup, exclusive key change or read-only confirmation. Never call Garmin."""
     try:
         mode = os.environ.pop("SLIPSTREAM_CONNECT_MODE", "")
         key = os.environ.pop("SLIPSTREAM_CONNECT_KEY", "")
         raw = os.environ.pop("GARMINTOKENS", "")
-        _require(mode == "migrating" and raw)
+        new_key = os.environ.pop("SLIPSTREAM_CONNECT_NEXT_KEY", "")
+        _require(mode == "migrating")
         context = _context("connect-session-setup", "setup", key, manual=True)
         action = os.environ["SLIPSTREAM_SESSION_ACTION"]
-        _require(action in ("provision", "confirm"))
+        _require(action in ("provision", "confirm", "rotate", "verify-rotation"))
+        _require(bool(raw) == (action in ("provision", "confirm")))
+        _require(bool(new_key) == (action == "rotate"))
+        _require(bool(os.environ.get("SLIPSTREAM_ROTATION_RUN")) == (action == "verify-rotation"))
         backend = _backend()
-        if action == "provision":
+        if action == "rotate":
+            _require(re.fullmatch(r"[A-Za-z0-9_-]{43}=", new_key))
+            backend.rotate(**context, new_key=new_key.encode("ascii"), run=_number("GITHUB_RUN_ID"))
+        elif action == "verify-rotation":
+            backend.verify_rotation(**context, run=_number("SLIPSTREAM_ROTATION_RUN"))
+        elif action == "provision":
             backend.provision(**context, raw=raw)
         else:
             backend.confirm(**context, raw=raw)

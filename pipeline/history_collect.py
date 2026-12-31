@@ -293,11 +293,68 @@ def collect(
 
 
 def date_phase(job, run, day, handoff, *, source_factory=None):
+    folder, intent, binding = _admit_date(job, run, day, handoff)
+    return _collect_date(job, day, folder, intent, binding, source_factory)
+
+
+def managed_date_phase(job, run, day, handoff, *, binding, account, key, repo):
+    """Trusted child entry. The controller supplies the previously bound intent digest."""
+    import os
+
+    from .history_source import Clock, HistorySource
+    from .sources.provider_config import ProviderSelection
+
+    clock = Clock()
+    started = clock.monotonic()
+    from .connect_session import Held, execute_history
+
+    folder, intent, actual = _admit_date(job, run, day, handoff)
+    if (
+        type(binding) is not str
+        or binding != actual
+        or job.plan["provider"] != "legacy"
+        or type(intent.get("max_seconds")) not in (float, int)
+        or not 0 < intent["max_seconds"] <= 899
+        or type(account) is not str
+        or digest(account.encode()) != job.plan["account_sha256"]
+        or {"GARMINTOKENS", "GARMINTOKENS_FILE", "SLIPSTREAM_CONNECT_KEY"}.intersection(os.environ)
+        or (folder / "DATE.lock").exists()
+    ):
+        raise Stop("date_admission_rejected")
+    chosen = ProviderSelection("legacy", account, managed=True)
+
+    def factory(plan, intent, folder):
+        source = HistorySource(plan, intent, folder, chosen=chosen, clock=clock)
+        source.started = started
+        return source
+
+    def collect_one():
+        if _admit_date(job, run, day, handoff)[2] != binding:
+            return 2
+        if (folder.parent / "CANCEL").exists() or clock.monotonic() - started + 30 >= intent["max_seconds"]:
+            return 2
+        return _collect_date(job, day, folder, intent, binding, factory)
+
+    try:
+        status, code = execute_history(
+            account=account, key=key, repo=repo, binding=binding, entry=collect_one
+        )
+    except Held:
+        raise DurabilityError("history_session_hold") from None
+    if status not in {"unchanged", "renewed"} or code not in (0, 2):
+        raise DurabilityError("history_session_hold")
+    # The inner data receipt alone cannot prove a successful close.
+    write(folder / "SESSION.json", dict(intent_sha256=binding, session=status, data_exit=code))
+    return code
+
+
+def _admit_date(job, run, day, handoff):
     if len(run) != 32 or any(c not in "0123456789abcdef" for c in run):
         raise Stop("invalid_run")
     datetime.strptime(day, "%Y-%m-%d")
     folder = job.folder / "runs" / run / day
-    intent = json.loads(read(folder / "INTENT.json"))
+    raw = read(folder / "INTENT.json")
+    intent = json.loads(raw)
     lease = json.loads(read(job.folder / "OWNER.lock"))
     nonce = json.loads(handoff)["nonce"]
     if (
@@ -319,13 +376,17 @@ def date_phase(job, run, day, handoff, *, source_factory=None):
         or type(intent["archive_reload"]) is not bool
     ):
         raise Stop("date_outside_plan")
-    write(folder / "DATE.lock", {"intent_sha256": digest(read(folder / "INTENT.json"))})
+    return folder, intent, digest(raw)
+
+
+def _collect_date(job, day, folder, intent, binding, source_factory):
+    write(folder / "DATE.lock", {"intent_sha256": binding})
     if source_factory is None:
         from .history_source import HistorySource
 
         source_factory = HistorySource
     targets = []
-    receipt = {"intent_sha256": digest(read(folder / "INTENT.json")), "targets": targets, "HTTP": 0}
+    receipt = {"intent_sha256": binding, "targets": targets, "HTTP": 0}
     source = None
     unhandled = False
     observations = {}

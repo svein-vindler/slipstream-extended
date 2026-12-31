@@ -70,7 +70,7 @@ def _login(*, env=None, chosen=None, identity_diagnostic=False):
     return read_only
 
 
-def _history_login(chosen, install, install_auth):
+def _history_login(chosen, install, install_auth, *, dated=None):
     """Internal dated-history connection; never returned through the read facade.
 
     The separate operator port installs its physical date/verb guard on both
@@ -82,20 +82,38 @@ def _history_login(chosen, install, install_auth):
 
     if (
         not isinstance(chosen, ProviderSelection)
-        or chosen.managed
+        or chosen.managed != (dated is not None)
         or chosen.provider != "legacy"
         or not chosen.account
     ):
         raise ValueError("Bound legacy history account required.")
+    if chosen.managed:
+        from ..history_source import HistorySource
+        from .history_owner import require_history_owner
+
+        if (
+            type(dated) is not HistorySource
+            or dated.chosen is not chosen
+            or dated._dated is None
+            or install != dated._install
+            or install_auth != dated._install_auth
+        ):
+            raise ValueError("Dated history guard required.")
+        owner = require_history_owner(chosen.account)
     sdk = Garmin()
     install(sdk.client._api_session)
     install(sdk.client.cs)
     install_auth(sdk.client)
     import json
 
-    credential = chosen.credential()
-    if not isinstance(json.loads(credential), dict):
-        raise ValueError("Serialized legacy session required.")
+    if chosen.managed:
+        credential = dated._dated.attach(owner, sdk.client)
+        # No outer SDK retries or path logging on this one-shot port.
+        sdk.connectapi = sdk.client.connectapi
+    else:
+        credential = chosen.credential()
+        if not isinstance(json.loads(credential), dict):
+            raise ValueError("Serialized legacy session required.")
     sdk.login(credential)
     if sdk.display_name != chosen.account:
         raise ValueError("Garmin account mismatch.")
